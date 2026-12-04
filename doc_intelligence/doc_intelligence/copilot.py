@@ -100,6 +100,23 @@ class CopilotError(Exception):
     (bad plan, permission denied, unknown doctype, ...)."""
 
 
+def _frappe_major_version():
+    try:
+        return int(str(frappe.__version__).split(".")[0])
+    except Exception:
+        return 15
+
+
+def agg_field(func, fieldname, alias):
+    """An aggregate column for frappe.get_list() that works on every supported
+    Frappe version: v14/v15 take "sum(amount) as total", while v16's query
+    builder rejects SQL functions written as strings and needs the dict form
+    {"SUM": "amount", "as": "total"}."""
+    if _frappe_major_version() >= 16:
+        return {func.upper(): fieldname, "as": alias}
+    return f"{func.lower()}({fieldname}) as {alias}"
+
+
 # ---------------------------------------------------------------------------
 # Schema context
 # ---------------------------------------------------------------------------
@@ -157,6 +174,13 @@ DEMO_PROMPTS = [
     "Show purchase orders waiting for approval",
     "Show today's deliveries",
     "Find customer ABC",
+    "How many leads were created on 10th of March 2026?",
+    "How many leads were converted to opportunity in June 2026?",
+    "How many leads were converted to quotation in June 2026?",
+    "Show total receivable",
+    "Show breakdown of payable",
+    "Show revenue breakdown in March 2026",
+    "Show total expenses in April 2026",
 ]
 
 
@@ -170,13 +194,18 @@ describing how to answer it — never the answer itself, and never SQL or code.
 
 Output schema (all keys required unless noted):
 {
-  "action": "list" | "count" | "get" | "create_draft" | "unsupported",
+  "action": "list" | "count" | "get" | "create_draft" | "metric" | "unsupported",
   "doctype": "<one of the schema doctypes, or the create-doctype for create_draft>",
   "filters": [["fieldname", "operator", value], ...],
   "fields": ["fieldname", ...],           // omit or [] to use sensible defaults
   "order_by": "fieldname asc|desc",       // omit if not relevant
   "limit": <int, omit for default>,
   "values": {"fieldname": value, ...},    // ONLY for create_draft
+  "metric": "<metric name>",              // ONLY for metric (see below)
+  "from_date": "YYYY-MM-DD" | null,       // ONLY for metric
+  "to_date": "YYYY-MM-DD" | null,         // ONLY for metric
+  "breakdown": true | false,              // ONLY for metric
+  "company": "<company name>" | null,     // ONLY for metric, only if the user named one
   "note": "<one short sentence of what you're about to do, shown to the user>"
 }
 
@@ -192,6 +221,20 @@ Rules:
 for doctypes present in the create-schema. Fill "values" only with fields present in that doctype's \
 schema; always include every field listed as mandatory for it if you can infer a reasonable value, \
 otherwise leave it out and let the user fill it in.
+- Use "metric" (doctype not needed) whenever the question is about one of these built-in business \
+metrics — they are computed from ERPNext's ledgers, which list/count over one doctype can't do correctly:
+    leads_created        — number of leads created in a period
+    leads_to_opportunity — leads converted to an opportunity in a period
+    leads_to_quotation   — leads converted to a quotation in a period
+    leads_to_customer    — leads converted to a customer in a period
+    receivable           — amount customers owe us (accounts receivable / debtors), as of to_date
+    payable              — amount we owe suppliers (accounts payable / creditors), as of to_date
+    revenue              — income / sales revenue / turnover for a period
+    expenses             — expenses / expenditure / costs for a period
+    profit               — net profit or loss for a period
+  Resolve the period into from_date/to_date (inclusive) using "today"; for receivable/payable set \
+only to_date (null = today). Leave both null if no period was mentioned. Set "breakdown" true when the \
+user asks for a breakdown / split / details / by customer, supplier or account / ageing.
 - If the question can't be answered with the given schema (wrong domain, needs a delete/submit/ \
 payment/refund/raw SQL, or asks about a doctype not in the schema), set action to "unsupported" and \
 explain briefly in "note".
@@ -311,11 +354,16 @@ def _validate_order_by(doctype, order_by):
 def validate_plan(plan, user=None):
     user = user or frappe.session.user
     action = plan.get("action")
-    if action not in ("list", "count", "get", "create_draft", "unsupported"):
+    if action not in ("list", "count", "get", "create_draft", "metric", "unsupported"):
         raise CopilotError("The AI proposed an unrecognised action.")
 
     if action == "unsupported":
         return {"action": "unsupported", "note": plan.get("note") or "I can't answer that with the data available."}
+
+    if action == "metric":
+        from doc_intelligence.doc_intelligence.analytics import validate_metric_plan
+
+        return validate_metric_plan(plan)
 
     doctype = plan.get("doctype")
     if not isinstance(doctype, str) or not doctype:
@@ -369,13 +417,19 @@ def execute_plan(plan, user=None):
         # Nothing is written yet — this is the proposal the user approves/cancels client-side.
         return {"action": "create_draft", "doctype": plan["doctype"], "values": plan["values"], "note": plan.get("note")}
 
+    if action == "metric":
+        from doc_intelligence.doc_intelligence.analytics import run_metric
+
+        return run_metric(plan["metric"], plan.get("from_date"), plan.get("to_date"),
+                          company=plan.get("company"), breakdown=plan.get("breakdown"))
+
     doctype = plan["doctype"]
     filters = plan["filters"]
 
     # No ignore_permissions, no user override: this runs as frappe.session.user,
     # so frappe.get_list applies that user's permission query conditions as usual.
     if action == "count":
-        rows = frappe.get_list(doctype, filters=filters, fields=["count(name) as total"])
+        rows = frappe.get_list(doctype, filters=filters, fields=[agg_field("count", "name", "total")])
         total = rows[0]["total"] if rows else 0
         return {"action": "count", "doctype": doctype, "total": cint(total), "note": plan.get("note")}
 
@@ -419,6 +473,17 @@ def ask(question, user=None):
         raise CopilotError("Please type a question.")
     plan = raw_plan = None
     try:
+        # Lead-by-date and financial-report questions are answered straight
+        # from ERPNext's ledgers when they're recognised — no LLM round-trip,
+        # and no chance of the model picking the wrong date field or period.
+        from doc_intelligence.doc_intelligence.analytics import answer_if_recognised
+
+        direct = answer_if_recognised(question, user)
+        if direct is not None:
+            plan = direct["plan"]
+            _log(question, plan, direct)
+            return direct
+
         raw_plan = build_query_plan(question, user)
         plan = validate_plan(raw_plan, user)
         result = execute_plan(plan, user)

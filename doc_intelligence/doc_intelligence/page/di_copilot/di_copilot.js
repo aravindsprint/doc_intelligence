@@ -99,6 +99,11 @@ const di_copilot = {
             return;
         }
 
+        if (res.action === "metric") {
+            this.render_metric(res);
+            return;
+        }
+
         // list / get
         const rows = res.rows || [];
         const fields = res.fields || [];
@@ -123,6 +128,51 @@ const di_copilot = {
             <div class="table-responsive">
                 <table class="table table-bordered"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
             </div>
+        `);
+    },
+
+    format_cell(col, row, currency) {
+        const val = row[col.key];
+        if (val === null || val === undefined || val === "") return "";
+        const esc = frappe.utils.escape_html;
+        switch (col.type) {
+            case "link": {
+                const doctype = col.doctype || row[col.doctype_key];
+                if (!doctype) return esc(String(val));
+                return `<a href="/app/${frappe.router.slug(doctype)}/${encodeURIComponent(val)}">${esc(String(val))}</a>`;
+            }
+            case "currency": return format_currency(val, currency);
+            case "percent": return `${flt(val, 1)}%`;
+            case "int": return format_number(val, null, 0);
+            case "date": return esc(frappe.datetime.str_to_user(val));
+            case "datetime": return esc(frappe.datetime.str_to_user(val));
+            default: return esc(String(val));
+        }
+    },
+
+    render_metric(res) {
+        const $result = $(this.root).find("#di-cp-result");
+        const esc = frappe.utils.escape_html;
+        const big = res.value_type === "currency" ? format_currency(res.value, res.currency) : format_number(res.value, null, 0);
+        const right = (t) => ["currency", "percent", "int"].includes(t) ? "text-align:right" : "";
+        const sections = (res.sections || []).map(sec => {
+            const head = sec.columns.map(c => `<th style="${right(c.type)}">${esc(c.label)}</th>`).join("");
+            const body = (sec.rows || []).map(row => `<tr>${sec.columns.map(c =>
+                `<td style="${right(c.type)}">${this.format_cell(c, row, res.currency)}</td>`).join("")}</tr>`).join("");
+            return `
+                <div style="font-weight:600;margin:18px 0 6px">${esc(sec.title)}</div>
+                <div class="table-responsive">
+                    <table class="table table-bordered table-sm"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
+                </div>`;
+        }).join("");
+        $result.html(`
+            <div style="background:var(--card-bg);border:1px solid var(--border-color);border-radius:10px;padding:24px;text-align:center">
+                <div style="color:var(--text-muted);font-size:13px;text-transform:uppercase;letter-spacing:.04em">${esc(res.title || "")}</div>
+                <div style="font-size:40px;font-weight:700;color:${res.value < 0 ? "#dc2626" : "#2563eb"}">${big}</div>
+                <div style="color:var(--text-muted)">${esc(res.subtitle || res.period_label || "")}</div>
+            </div>
+            ${sections}
+            ${res.note ? `<div style="color:var(--text-muted);font-size:12px;margin-top:12px">${esc(res.note)}</div>` : ""}
         `);
     },
 
