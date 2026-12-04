@@ -33,7 +33,7 @@
 
     <!-- Result -->
     <div v-if="result" class="di-card" style="margin-top:14px">
-      <div v-if="result.note" class="di-ask-note">{{ result.note }}</div>
+      <div v-if="result.note && result.action !== 'metric'" class="di-ask-note">{{ result.note }}</div>
 
       <!-- unsupported -->
       <div v-if="result.action === 'unsupported'" class="di-empty">
@@ -44,6 +44,36 @@
       <div v-else-if="result.action === 'count'" class="di-count-box">
         <div class="di-count-num">{{ result.total }}</div>
         <div class="di-count-label">{{ result.doctype }}</div>
+      </div>
+
+      <!-- metric (leads by date, receivable/payable, revenue/expenses/profit) -->
+      <div v-else-if="result.action === 'metric'">
+        <div class="di-count-box">
+          <div class="di-metric-title">{{ result.title }}</div>
+          <div class="di-count-num" :class="{ negative: result.value < 0 }">{{ formatValue(result) }}</div>
+          <div class="di-count-label">{{ result.subtitle || result.period_label }}</div>
+        </div>
+        <div v-for="(sec, si) in result.sections" :key="si" class="di-metric-section">
+          <h3>{{ sec.title }}</h3>
+          <div class="di-table-wrap">
+            <table class="di-item-table">
+              <thead>
+                <tr><th v-for="c in sec.columns" :key="c.key" :class="{ num: isNumeric(c) }">{{ c.label }}</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, ri) in sec.rows" :key="ri">
+                  <td v-for="c in sec.columns" :key="c.key" :class="{ num: isNumeric(c) }">
+                    <a v-if="c.type === 'link' && row[c.key] && (c.doctype || row[c.doctype_key])"
+                       :href="`/app/${slug(c.doctype || row[c.doctype_key])}/${encodeURIComponent(row[c.key])}`"
+                       target="_blank">{{ row[c.key] }}</a>
+                    <template v-else>{{ formatCell(c, row[c.key], result.currency) }}</template>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div v-if="result.note" class="di-ask-note" style="margin-top:12px;margin-bottom:0">{{ result.note }}</div>
       </div>
 
       <!-- create_draft -->
@@ -112,6 +142,36 @@ function slug(doctype) {
   return doctype.toLowerCase().replace(/ /g, '-')
 }
 
+function formatMoney(value, currency) {
+  const n = Number(value || 0)
+  if (!currency) return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(n)
+  } catch {
+    return `${currency} ${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  }
+}
+
+function formatValue(res) {
+  return res.value_type === 'currency' ? formatMoney(res.value, res.currency) : Number(res.value || 0).toLocaleString()
+}
+
+function isNumeric(col) {
+  return ['currency', 'percent', 'int'].includes(col.type)
+}
+
+function formatCell(col, value, currency) {
+  if (value === null || value === undefined || value === '') return ''
+  switch (col.type) {
+    case 'currency': return formatMoney(value, currency)
+    case 'percent': return `${Number(value).toFixed(1)}%`
+    case 'int': return Number(value).toLocaleString()
+    case 'date': return new Date(`${String(value).slice(0, 10)}T00:00:00`).toLocaleDateString()
+    case 'datetime': return new Date(String(value).replace(' ', 'T')).toLocaleString()
+    default: return String(value)
+  }
+}
+
 onMounted(async () => {
   try {
     demoPrompts.value = await api.copilotDemoPrompts() || []
@@ -169,6 +229,10 @@ h3 { font-size: 14px; margin: 0 0 12px; color: var(--di-navy); }
 .di-count-box { text-align: center; padding: 24px; }
 .di-count-num { font-size: 40px; font-weight: 700; color: var(--di-blue); }
 .di-count-label { color: var(--di-muted); }
+.di-count-num.negative { color: #dc2626; }
+.di-metric-title { color: var(--di-muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.di-metric-section { margin-top: 18px; }
+.di-item-table th.num, .di-item-table td.num { text-align: right; }
 
 .di-table-wrap { overflow-x: auto; }
 .di-item-table { width: 100%; border-collapse: collapse; font-size: 13px; }
