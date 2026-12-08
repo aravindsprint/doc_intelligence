@@ -315,44 +315,65 @@ function open_txn_dialog(frm, txn_type) {
             const data = r.message;
             const ext = data.extracted || {};
             const has_party = !!data.party_type;
+            const esc = frappe.utils.escape_html;
+            const cur = data.currency || "";
+            const has_rate = txn_type !== "Material Request";
+            const money = (v) => cur ? format_currency(flt(v), cur) : format_number(flt(v), null, 2);
+            const tax = has_rate ? (data.tax || {}) : {};
+            const net = (data.items || []).reduce((t, it) => t + flt(it.qty || 1) * flt(it.rate), 0);
 
             // Items preview table
             const items_html = (() => {
                 const rows = (data.items || []).map((it, i) => {
                     const badge = it.status === "matched"
-                        ? `<span style="color:green">&#10003; ${it.item_code}</span>`
-                        : `<span style="color:#d97706">&#9888; will create</span>`;
+                        ? `<small style="color:green">&#10003; Item ${esc(it.item_code)}</small>`
+                        : `<small style="color:#b45309">New item will be created</small>`;
                     return `<tr>
-                        <td>${i+1}</td><td>${it.item_name}</td>
-                        <td>${it.qty}</td><td>${it.rate}</td><td>${it.uom}</td><td>${badge}</td>
+                        <td>${i+1}</td><td>${esc(it.description || it.item_name)}<br>${badge}</td>
+                        <td style="text-align:right">${flt(it.qty)}</td><td>${esc(it.uom || "Nos")}</td>
+                        ${has_rate ? `<td style="text-align:right">${money(it.rate)}</td>
+                        <td style="text-align:right">${money(flt(it.qty || 1) * flt(it.rate))}</td>` : ""}
                     </tr>`;
                 }).join("");
+                const span = 5;
+                const tax_row = tax.amount
+                    ? `<tr><td colspan="${span}" style="text-align:right">${esc(tax.description || "Tax")}
+                        ${tax.account ? `<br><small style="color:#64748b">posts to ${esc(tax.account)}</small>`
+                                      : `<br><small style="color:#b91c1c">no tax account found — will be skipped</small>`}</td>
+                        <td style="text-align:right">${money(tax.amount)}</td></tr>` : "";
+                const foot = has_rate ? `<tfoot>
+                        <tr><td colspan="${span}" style="text-align:right">Net total</td><td style="text-align:right">${money(net)}</td></tr>
+                        ${tax_row}
+                        <tr><td colspan="${span}" style="text-align:right"><b>Grand total</b></td>
+                            <td style="text-align:right"><b>${money(net + (tax.account ? flt(tax.amount) : 0))}</b></td></tr>
+                    </tfoot>` : "";
                 return `<table class="table table-bordered table-sm" style="font-size:12px">
-                    <thead style="background:#1a2744;color:white">
-                        <tr><th>#</th><th>Item</th><th>Qty</th><th>Rate</th><th>UOM</th><th>Item Link</th></tr>
-                    </thead><tbody>${rows}</tbody></table>`;
+                    <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>UOM</th>${has_rate ? "<th>Rate</th><th>Amount</th>" : ""}</tr></thead>
+                    <tbody>${rows}</tbody>${foot}</table>`;
             })();
 
             const party_note = !has_party ? "" : (data.matched_party
-                ? `<span style="color:green">&#10003; Matched ${data.party_type}: ${data.matched_party}${data.party_match_confidence < 100 ? ` (${data.party_match_confidence}% confidence)` : ""}</span>`
+                ? `<span style="color:green">&#10003; Matched ${data.party_type}: ${esc(data.matched_party)}${data.party_match_confidence < 100 ? ` (${data.party_match_confidence}% confidence)` : ""}</span>`
                 : data.party_multiple_matches
-                    ? `<span style="color:#b91c1c">&#9888; Multiple similar ${data.party_type}s found — please select manually below.</span>`
-                    : `<span style="color:#d97706">&#9888; ${data.party_type} not found — select manually.</span>`);
+                    ? `<span style="color:#b91c1c">&#9888; Several similar ${data.party_type}s exist — pick the right one below.</span>`
+                    : `<span style="color:#b45309">New ${data.party_type.toLowerCase()} <b>${esc(data.party_name || "")}</b> will be created.</span>`);
 
             const validation = data.validation || {};
-            const risk_banner = validation.risk_level === "HIGH"
+            const risk_banner = !has_rate ? "" : validation.risk_level === "HIGH"
                 ? `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px">
                     <strong>&#9888; Totals don't match</strong><br>
-                    AI-reported total: &#8377;${validation.detected_grand_total} ·
-                    Recalculated from line items: &#8377;${validation.calculated_grand_total} ·
-                    Mismatch: &#8377;${validation.mismatch_amount}<br>
-                    Double-check the line items below before creating this ${txn_type}.
+                    Document total: ${money(validation.detected_grand_total)} ·
+                    Recalculated: ${money(validation.calculated_grand_total)} ·
+                    Difference: ${money(validation.mismatch_amount)}<br>
+                    Check the line items and tax before creating this ${txn_type}.
                    </div>`
                 : validation.risk_level === "LOW"
                     ? `<div style="background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;border-radius:8px;padding:8px 12px;margin-bottom:12px;font-size:12px">
-                        &#10003; Totals check out (recalculated: &#8377;${validation.calculated_grand_total})
+                        &#10003; Totals check out (${money(validation.calculated_grand_total)}${tax.amount ? " including tax" : ""})
                        </div>`
                     : "";
+            const warn_banner = (data.warnings || []).map(w =>
+                `<div style="background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px">${esc(w)}</div>`).join("");
 
             const dup = data.duplicate_of;
             const duplicate_banner = dup
@@ -364,19 +385,22 @@ function open_txn_dialog(frm, txn_type) {
 
             const fields = [{
                 fieldtype: "HTML", fieldname: "banner",
-                options: `${risk_banner}${duplicate_banner}<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:10px;margin-bottom:10px;font-size:12px">
-                    <strong>AI Extracted</strong> (${data.ai_provider || "ai"})${has_party ? "<br>" + party_note : ""}
+                options: `${risk_banner}${duplicate_banner}${warn_banner}<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:10px;margin-bottom:10px;font-size:12px">
+                    <strong>Read from the document</strong> (${esc(data.ai_provider || "AI")})${has_party ? "<br>" + party_note : ""}
                 </div>`,
             }];
 
             if (has_party) {
                 fields.push({
-                    fieldtype: "Link", fieldname: "party", label: data.party_type,
-                    options: data.party_type, reqd: 1, default: data.matched_party || "",
+                    fieldtype: "Link", fieldname: "party", label: `${data.party_type} (existing)`,
+                    options: data.party_type, default: data.matched_party || "",
+                    description: `Leave empty to create the ${data.party_type.toLowerCase()} named below.`,
                 });
+                fields.push({fieldtype: "Data", fieldname: "party_name", label: `${data.party_type} name on document`,
+                             default: data.party_name || ""});
             }
 
-            fields.push({fieldtype: "Link", fieldname: "company", label: "Company", options: "Company", reqd: 1, default: frappe.defaults.get_default("company")});
+            fields.push({fieldtype: "Link", fieldname: "company", label: "Company", options: "Company", reqd: 1, default: data.company || frappe.defaults.get_default("company")});
             fields.push({fieldtype: "Date", fieldname: "transaction_date", label: "Date", default: ext.transaction_date || frappe.datetime.get_today()});
 
             if (txn_type === "Material Request") {
@@ -388,10 +412,10 @@ function open_txn_dialog(frm, txn_type) {
                 const dlabel = (txn_type === "Quotation") ? "Valid Till"
                     : (txn_type === "Sales Order") ? "Delivery Date" : "Required By";
                 fields.push({fieldtype: "Date", fieldname: "valid_till", label: dlabel, default: ext.valid_till || ""});
-                fields.push({fieldtype: "Data", fieldname: "currency", label: "Currency", default: ext.currency || "INR"});
+                fields.push({fieldtype: "Link", fieldname: "currency", label: "Currency", options: "Currency", default: cur});
             }
 
-            fields.push({fieldtype: "Section Break", label: "Items"});
+            fields.push({fieldtype: "Section Break", label: cur && has_rate ? `Items (${esc(cur)})` : "Items"});
             fields.push({fieldtype: "HTML", fieldname: "items_html", options: items_html});
 
             if (dup) {
@@ -405,14 +429,19 @@ function open_txn_dialog(frm, txn_type) {
 
             const d = new frappe.ui.Dialog({
                 title: `Create ${txn_type}`,
-                size: "large",
+                size: "extra-large",
                 fields: fields,
                 primary_action_label: `Create Draft ${txn_type}`,
                 primary_action(values) {
-                    if (has_party && !values.party) {
-                        frappe.msgprint(`Please select a ${data.party_type}.`);
-                        return;
+                    if (has_party) {
+                        values.party = values.party || (values.party_name || "").trim();
+                        if (!values.party) {
+                            frappe.msgprint(`The ${data.party_type.toLowerCase()} name couldn't be read from the document — enter it above.`);
+                            return;
+                        }
                     }
+                    Object.assign(values, {tax_amount: tax.amount || 0, tax_rate: tax.rate || 0,
+                                           tax_description: tax.description || "", tax_account: tax.account || ""});
                     if (dup && !values.confirm_duplicate) {
                         frappe.msgprint("Please confirm this is not a duplicate before creating it.");
                         return;
@@ -429,9 +458,15 @@ function open_txn_dialog(frm, txn_type) {
                         },
                         callback(res) {
                             frappe.hide_progress();
-                            if (res.message && res.message.name) {
-                                frappe.show_alert({message: `${txn_type} ${res.message.name} created (draft)!`, indicator: "green"}, 5);
-                                frappe.set_route("Form", txn_type, res.message.name);
+                            const m = res.message;
+                            if (m && m.name) {
+                                const made = [];
+                                if (m.created && m.created.party) made.push(`${data.party_type.toLowerCase()} ${m.created.party}`);
+                                if (m.created && m.created.items.length) made.push(`${m.created.items.length} new item(s)`);
+                                frappe.show_alert({message: `${txn_type} ${m.name} created (draft${m.grand_total ? ", " + format_currency(m.grand_total, m.currency) : ""})`
+                                    + (made.length ? ` · also created ${made.join(" and ")}` : ""), indicator: "green"}, 8);
+                                (m.warnings || []).forEach(w => frappe.msgprint(w));
+                                frappe.set_route("Form", txn_type, m.name);
                             }
                         },
                         error() { frappe.hide_progress(); },
@@ -448,7 +483,7 @@ function open_txn_dialog(frm, txn_type) {
 
 // === Doc Intelligence: Capture Photo (camera) button ===
 function add_camera_capture_button(frm) {
-    frm.add_custom_button('<i class="fa fa-camera"></i> Capture Photo', () => {
+    frm.add_custom_button(__("Capture Photo"), () => {
         open_multi_capture_dialog(frm);
     });
 }
