@@ -60,144 +60,9 @@ frappe.ui.form.on("AI Document", {
                     callback(r) {
                         frappe.hide_progress();
                         if (!r.message) return;
-                        const data = r.message;
-                        const ext = data.extracted || {};
-
-                        const items_html = (() => {
-                            let rows = (data.items || []).map((item, i) =>
-                                `<tr>
-                                    <td>${i+1}</td>
-                                    <td>${item.item_name || ""}</td>
-                                    <td>${item.qty || 1}</td>
-                                    <td>${item.rate || 0}</td>
-                                    <td>${((item.qty||1) * (item.rate||0)).toFixed(2)}</td>
-                                    <td>${item.uom || "Nos"}</td>
-                                </tr>`
-                            ).join("");
-                            return `<table class="table table-bordered table-sm" style="font-size:12px">
-                                <thead style="background:#1a2744;color:white">
-                                    <tr><th>#</th><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th><th>UOM</th></tr>
-                                </thead>
-                                <tbody>${rows}</tbody>
-                                <tfoot>
-                                    <tr><td colspan="4" style="text-align:right"><b>Grand Total</b></td>
-                                    <td><b>&#8377;${ext.grand_total || 0}</b></td><td></td></tr>
-                                </tfoot>
-                            </table>`;
-                        })();
-
-                        const supplier_note = data.matched_supplier
-                            ? `<span style="color:green">&#10003; Matched: ${data.matched_supplier}${data.supplier_match_confidence < 100 ? ` (${data.supplier_match_confidence}% confidence)` : ""}</span>`
-                            : data.supplier_multiple_matches
-                                ? `<span style="color:#b91c1c">&#9888; Multiple similar suppliers found — please select manually below.</span>`
-                                : `<span style="color:orange">&#9888; Not found in ERPNext. Select manually.</span>`;
-
-                        const validation = data.validation || {};
-                        const risk_banner = validation.risk_level === "HIGH"
-                            ? `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px">
-                                <strong>&#9888; Totals don't match</strong><br>
-                                AI-reported total: &#8377;${validation.detected_grand_total} ·
-                                Recalculated from line items: &#8377;${validation.calculated_grand_total} ·
-                                Mismatch: &#8377;${validation.mismatch_amount}<br>
-                                Double-check the line items and tax amount before creating this invoice.
-                               </div>`
-                            : validation.risk_level === "LOW"
-                                ? `<div style="background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;border-radius:8px;padding:8px 12px;margin-bottom:12px;font-size:12px">
-                                    &#10003; Totals check out (recalculated: &#8377;${validation.calculated_grand_total})
-                                   </div>`
-                                : "";
-
-                        const dup = data.duplicate_of;
-                        const duplicate_banner = dup
-                            ? `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px">
-                                <strong>&#9888; Possible duplicate invoice</strong><br>
-                                Bill No "${ext.bill_no || ""}" already exists as <b>${dup.name}</b>
-                                (Supplier: ${dup.supplier}, Total: &#8377;${dup.grand_total}).
-                               </div>`
-                            : "";
-
-                        const dialog_fields = [
-                            {
-                                fieldtype: "HTML",
-                                fieldname: "preview_html",
-                                options: `${risk_banner}${duplicate_banner}<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:12px;margin-bottom:12px;font-size:12px">
-                                    <strong>AI Extracted</strong> (${data.ai_provider || "groq"})<br>
-                                    Supplier: <b>${ext.supplier_name || "N/A"}</b> |
-                                    Invoice: <b>${ext.bill_no || "N/A"}</b> |
-                                    Date: <b>${ext.bill_date || "N/A"}</b> |
-                                    Total: <b>&#8377;${ext.grand_total || 0}</b><br>
-                                    ${supplier_note}
-                                </div>`
-                            },
-                            {fieldtype: "Link", fieldname: "supplier", label: "Supplier", options: "Supplier", reqd: 1, default: data.matched_supplier || ""},
-                            {fieldtype: "Data", fieldname: "bill_no", label: "Supplier Invoice No", reqd: 1, default: ext.bill_no || ""},
-                            {fieldtype: "Date", fieldname: "bill_date", label: "Supplier Invoice Date", reqd: 1, default: ext.bill_date || frappe.datetime.get_today()},
-                            {fieldtype: "Date", fieldname: "posting_date", label: "Posting Date", reqd: 1, default: frappe.datetime.get_today()},
-                            {fieldtype: "Column Break"},
-                            {fieldtype: "Date", fieldname: "due_date", label: "Due Date", default: ext.due_date || ""},
-                            {fieldtype: "Link", fieldname: "company", label: "Company", options: "Company", reqd: 1, default: frappe.defaults.get_default("company")},
-                            {fieldtype: "Select", fieldname: "naming_series", label: "Series", options: "\nPINV26/.#####\nEXPINV26/.#####", default: "PINV26/.#####"},
-                            {fieldtype: "Section Break", label: "Items"},
-                            {fieldtype: "HTML", fieldname: "items_html", options: items_html},
-                            {fieldtype: "Section Break", label: "Remarks"},
-                            {fieldtype: "Small Text", fieldname: "remarks", label: "Remarks", default: ext.remarks || `Created from AI Document: ${frm.doc.name}`},
-                        ];
-
-                        if (dup) {
-                            dialog_fields.push({fieldtype: "Section Break"});
-                            dialog_fields.push({
-                                fieldtype: "Check",
-                                fieldname: "confirm_duplicate",
-                                label: "Create anyway — I've verified this is not a duplicate",
-                            });
-                        }
-
-                        const d = new frappe.ui.Dialog({
-                            title: "Create Purchase Invoice",
-                            size: "large",
-                            fields: dialog_fields,
-                            primary_action_label: "Create Draft Purchase Invoice",
-                            primary_action(values) {
-                                if (!values.supplier) {
-                                    frappe.msgprint("Please select a Supplier.");
-                                    return;
-                                }
-                                if (dup && !values.confirm_duplicate) {
-                                    frappe.msgprint("Please confirm this is not a duplicate invoice before creating it.");
-                                    return;
-                                }
-                                d.hide();
-                                frappe.show_progress("Creating Purchase Invoice...", 0, 100);
-                                frappe.call({
-                                    method: "doc_intelligence.doc_intelligence.api.create_purchase_invoice_doc",
-                                    args: {
-                                        supplier: values.supplier,
-                                        bill_no: values.bill_no,
-                                        bill_date: values.bill_date,
-                                        posting_date: values.posting_date,
-                                        due_date: values.due_date || values.posting_date,
-                                        company: values.company,
-                                        currency: ext.currency || "INR",
-                                        items: JSON.stringify(data.items || []),
-                                        remarks: values.remarks,
-                                        naming_series: values.naming_series || "PINV26/.#####",
-                                        confirm_duplicate: values.confirm_duplicate ? 1 : 0
-                                    },
-                                    callback(r) {
-                                        frappe.hide_progress();
-                                        if (r.message && r.message.name) {
-                                            frappe.show_alert({message: `Purchase Invoice ${r.message.name} created!`, indicator: "green"}, 5);
-                                            frappe.set_route("Form", "Purchase Invoice", r.message.name);
-                                        }
-                                    },
-                                    error(r) {
-                                        frappe.hide_progress();
-                                    }
-                                });
-                            }
-                        });
-                        d.show();
-                    }
+                        di_show_purchase_invoice_dialog(frm, r.message);
+                    },
+                    error() { frappe.hide_progress(); }
                 });
             }, "Create");
 
@@ -769,3 +634,154 @@ function upload_captured_photo(frm, file_obj) {
 }
 // === end Capture Photo (camera) button ===
 
+
+
+// ---------------------------------------------------------------------------
+// Purchase Invoice review dialog: everything is prefilled from the scan; a
+// missing supplier / items are created on confirm, and the scanned tax (VAT)
+// is added so the draft's total matches the supplier's invoice.
+// ---------------------------------------------------------------------------
+function di_show_purchase_invoice_dialog(frm, data) {
+    const ext = data.extracted || {};
+    const cur = data.currency || "";
+    const esc = frappe.utils.escape_html;
+    const money = (v) => format_currency(flt(v), cur);
+    const tax = data.tax || {};
+    const net = (data.items || []).reduce((t, it) => t + flt(it.qty || 1) * flt(it.rate), 0);
+
+    const rows = (data.items || []).map((it, i) => `
+        <tr>
+            <td>${i + 1}</td>
+            <td>${esc(it.item_name || "")}<br>
+                <small style="color:${it.status === "matched" ? "green" : "#b45309"}">
+                    ${it.status === "matched" ? "&#10003; Item " + esc(it.item_code) : "New item will be created"}
+                </small></td>
+            <td style="text-align:right">${flt(it.qty || 1)}</td>
+            <td>${esc(it.uom || "Nos")}</td>
+            <td style="text-align:right">${money(it.rate)}</td>
+            <td style="text-align:right">${money(flt(it.qty || 1) * flt(it.rate))}</td>
+        </tr>`).join("");
+    const tax_row = tax.amount
+        ? `<tr><td colspan="5" style="text-align:right">${esc(tax.description || "Tax")}
+               ${tax.account ? `<br><small style="color:#64748b">posts to ${esc(tax.account)}</small>`
+                             : `<br><small style="color:#b91c1c">no tax account found — will be skipped</small>`}</td>
+               <td style="text-align:right">${money(tax.amount)}</td></tr>`
+        : "";
+    const items_html = `<table class="table table-bordered table-sm" style="font-size:12px">
+        <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>UOM</th><th>Rate</th><th>Amount</th></tr></thead>
+        <tbody>${rows}</tbody>
+        <tfoot>
+            <tr><td colspan="5" style="text-align:right">Net total</td><td style="text-align:right">${money(net)}</td></tr>
+            ${tax_row}
+            <tr><td colspan="5" style="text-align:right"><b>Grand total</b></td>
+                <td style="text-align:right"><b>${money(net + (tax.account ? flt(tax.amount) : 0))}</b></td></tr>
+        </tfoot></table>`;
+
+    const supplier_note = data.matched_supplier
+        ? `<span style="color:green">&#10003; Matched existing supplier: ${esc(data.matched_supplier)}${data.supplier_match_confidence < 100 ? ` (${data.supplier_match_confidence}% confidence)` : ""}</span>`
+        : data.supplier_multiple_matches
+            ? `<span style="color:#b91c1c">&#9888; Several similar suppliers exist — pick the right one below.</span>`
+            : `<span style="color:#b45309">New supplier <b>${esc(data.supplier_name || "")}</b> will be created.</span>`;
+
+    const v = data.validation || {};
+    const banner = (bg, border, color, html) =>
+        `<div style="background:${bg};border:1px solid ${border};color:${color};border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px">${html}</div>`;
+    const risk_banner = v.risk_level === "HIGH"
+        ? banner("#fef2f2", "#fecaca", "#991b1b", `<strong>&#9888; Totals don't match</strong><br>
+            Invoice total: ${money(v.detected_grand_total)} · Recalculated: ${money(v.calculated_grand_total)} ·
+            Difference: ${money(v.mismatch_amount)}<br>Check the line items and tax before creating.`)
+        : v.risk_level === "LOW"
+            ? banner("#f0fdf4", "#bbf7d0", "#166534", `&#10003; Totals check out (${money(v.calculated_grand_total)} including tax)`)
+            : "";
+    const dup = data.duplicate_of;
+    const duplicate_banner = dup
+        ? banner("#fef2f2", "#fecaca", "#991b1b", `<strong>&#9888; Possible duplicate invoice</strong><br>
+            Bill No "${esc(ext.bill_no || "")}" already exists as <b>${esc(dup.name)}</b>
+            (Supplier: ${esc(dup.supplier)}, Total: ${money(dup.grand_total)}).`)
+        : "";
+    const warn_banner = (data.warnings || []).map(w => banner("#fffbeb", "#fde68a", "#92400e", esc(w))).join("");
+
+    const fields = [
+        {fieldtype: "HTML", fieldname: "preview_html", options: `${risk_banner}${duplicate_banner}${warn_banner}
+            <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:12px;margin-bottom:12px;font-size:12px">
+                <strong>Read from the document</strong> (${esc(data.ai_provider || "AI")})<br>
+                Supplier: <b>${esc(data.supplier_name || "N/A")}</b> | Invoice: <b>${esc(ext.bill_no || "N/A")}</b> |
+                Date: <b>${esc(ext.bill_date || "N/A")}</b> | Total: <b>${money(ext.grand_total)}</b><br>${supplier_note}
+            </div>`},
+        {fieldtype: "Link", fieldname: "supplier", label: "Supplier (existing)", options: "Supplier",
+         default: data.matched_supplier || "",
+         description: "Leave empty to create the supplier named below."},
+        {fieldtype: "Data", fieldname: "supplier_name", label: "Supplier name on invoice", default: data.supplier_name || ""},
+        {fieldtype: "Data", fieldname: "bill_no", label: "Supplier Invoice No", reqd: 1, default: ext.bill_no || ""},
+        {fieldtype: "Date", fieldname: "bill_date", label: "Supplier Invoice Date", reqd: 1, default: ext.bill_date || frappe.datetime.get_today()},
+        {fieldtype: "Column Break"},
+        {fieldtype: "Date", fieldname: "posting_date", label: "Posting Date", reqd: 1, default: frappe.datetime.get_today()},
+        {fieldtype: "Date", fieldname: "due_date", label: "Due Date", default: ext.due_date || ""},
+        {fieldtype: "Link", fieldname: "company", label: "Company", options: "Company", reqd: 1, default: data.company || frappe.defaults.get_default("company")},
+        {fieldtype: "Select", fieldname: "naming_series", label: "Series",
+         options: (data.naming_series_options || []).join("\n"), default: data.naming_series || ""},
+        {fieldtype: "Section Break", label: `Items (${esc(cur)})`},
+        {fieldtype: "HTML", fieldname: "items_html", options: items_html},
+        {fieldtype: "Section Break", label: "Remarks"},
+        {fieldtype: "Small Text", fieldname: "remarks", label: "Remarks", default: ext.remarks || `Created from AI Document: ${frm.doc.name}`},
+    ];
+    if (dup) {
+        fields.push({fieldtype: "Section Break"});
+        fields.push({fieldtype: "Check", fieldname: "confirm_duplicate",
+                     label: "Create anyway — I've verified this is not a duplicate"});
+    }
+
+    const d = new frappe.ui.Dialog({
+        title: "Create Purchase Invoice",
+        size: "extra-large",
+        fields,
+        primary_action_label: "Create Draft Purchase Invoice",
+        primary_action(values) {
+            const supplier = values.supplier || (values.supplier_name || "").trim();
+            if (!supplier) {
+                frappe.msgprint("The supplier name couldn't be read from the document — enter it above.");
+                return;
+            }
+            if (dup && !values.confirm_duplicate) {
+                frappe.msgprint("Please confirm this is not a duplicate invoice before creating it.");
+                return;
+            }
+            d.hide();
+            frappe.show_progress("Creating Purchase Invoice...", 0, 100);
+            frappe.call({
+                method: "doc_intelligence.doc_intelligence.api.create_purchase_invoice_doc",
+                args: {
+                    supplier,
+                    bill_no: values.bill_no,
+                    bill_date: values.bill_date,
+                    posting_date: values.posting_date,
+                    due_date: values.due_date || values.posting_date,
+                    company: values.company,
+                    currency: cur,
+                    items: JSON.stringify(data.items || []),
+                    remarks: values.remarks,
+                    naming_series: values.naming_series,
+                    confirm_duplicate: values.confirm_duplicate ? 1 : 0,
+                    tax_amount: tax.amount || 0,
+                    tax_rate: tax.rate || 0,
+                    tax_description: tax.description || "",
+                    tax_account: tax.account || "",
+                },
+                callback(r) {
+                    frappe.hide_progress();
+                    const res = r.message;
+                    if (!res || !res.name) return;
+                    const made = [];
+                    if (res.created && res.created.supplier) made.push(`supplier ${res.created.supplier}`);
+                    if (res.created && res.created.items.length) made.push(`${res.created.items.length} new item(s)`);
+                    frappe.show_alert({message: `Purchase Invoice ${res.name} created (${format_currency(res.grand_total, res.currency)})`
+                        + (made.length ? ` · also created ${made.join(" and ")}` : ""), indicator: "green"}, 8);
+                    (res.warnings || []).forEach(w => frappe.msgprint(w));
+                    frappe.set_route("Form", "Purchase Invoice", res.name);
+                },
+                error() { frappe.hide_progress(); }
+            });
+        }
+    });
+    d.show();
+}
