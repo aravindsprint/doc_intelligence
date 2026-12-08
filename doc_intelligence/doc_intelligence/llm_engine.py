@@ -36,12 +36,14 @@ def explain_provider_error(provider_id, message):
     if "http 404" in low and ("model" in low or "no longer available" in low or "unavailable" in low):
         return ("This model has been retired by the provider. Pick a current one with 'Refresh models', "
                 "or clear the model field to use the built-in default. | " + m)
-    if "http 402" in low or "billing" in low or "subscription" in low:
-        return ("The provider account needs billing or a plan activated before the API can be used "
-                "(e.g. Mistral: activate the free Experiment plan in console.mistral.ai). | " + m)
+    # Checked before the billing rule: OpenAI's no-credits message links to its
+    # billing page, so it also contains the word "billing".
     if "insufficient_quota" in low or ("credit" in low and "http 429" in low):
         return ("The provider account has no credits left. Add credits in its billing page, or leave it "
                 "blank and use a free provider such as Groq. | " + m)
+    if "http 402" in low or "billing" in low or "subscription" in low:
+        return ("The provider account needs billing or a plan activated before the API can be used "
+                "(e.g. Mistral: activate the free Experiment plan in console.mistral.ai). | " + m)
     return m
 
 
