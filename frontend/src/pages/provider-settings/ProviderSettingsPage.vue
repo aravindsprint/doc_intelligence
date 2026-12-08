@@ -93,9 +93,9 @@ const form = ref({})
 
 const providers = [
   { id: 'groq', label: 'Groq', keyField: 'groq_api_key', modelField: 'groq_model', defaultModel: 'openai/gpt-oss-120b' },
-  { id: 'gemini', label: 'Gemini', keyField: 'gemini_api_key', modelField: 'gemini_model', defaultModel: 'gemini-2.5-flash' },
+  { id: 'gemini', label: 'Gemini', keyField: 'gemini_api_key', modelField: 'gemini_model', defaultModel: 'gemini-flash-lite-latest' },
   { id: 'cerebras', label: 'Cerebras', keyField: 'cerebras_api_key', modelField: 'cerebras_model', defaultModel: 'llama3.1-70b' },
-  { id: 'openrouter', label: 'OpenRouter', keyField: 'openrouter_api_key', modelField: 'openrouter_model', defaultModel: 'meta-llama/llama-3.3-70b-instruct:free' },
+  { id: 'openrouter', label: 'OpenRouter', keyField: 'openrouter_api_key', modelField: 'openrouter_model', defaultModel: 'openrouter/free' },
   { id: 'mistral', label: 'Mistral', keyField: 'mistral_api_key', modelField: 'mistral_model', defaultModel: 'mistral-small-latest' },
   { id: 'claude', label: 'Claude', keyField: 'claude_api_key', modelField: 'claude_model', defaultModel: 'claude-haiku-4-5-20251001' },
   { id: 'openai', label: 'OpenAI (ChatGPT)', keyField: 'openai_api_key', modelField: 'openai_model', defaultModel: 'gpt-4o-mini' },

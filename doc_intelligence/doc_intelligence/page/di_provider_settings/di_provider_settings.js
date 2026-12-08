@@ -48,9 +48,9 @@ frappe.pages["di-provider-settings"].on_page_load = function(wrapper) {
 const di_ps = {
     P: [
         {id:"groq", name:"Groq", dot:"#7C3FE4", free:true, stat:"30 RPM · 14,400 req/day · 131K ctx", hint:"gsk_...", docs:"https://console.groq.com", kf:"groq_api_key", mf:"groq_model", models:["openai/gpt-oss-120b","openai/gpt-oss-20b","qwen/qwen3.8-27b"]},
-        {id:"gemini", name:"Google Gemini", dot:"#1D9E75", free:true, stat:"1,500 req/day · 1M token context", hint:"AIza...", docs:"https://aistudio.google.com", kf:"gemini_api_key", mf:"gemini_model", models:["gemini-2.5-flash","gemini-2.0-flash","gemini-1.5-flash"]},
+        {id:"gemini", name:"Google Gemini", dot:"#1D9E75", free:true, stat:"1,500 req/day · 1M token context", hint:"AIza...", docs:"https://aistudio.google.com", kf:"gemini_api_key", mf:"gemini_model", models:["gemini-flash-lite-latest","gemini-flash-latest","gemini-3.5-flash-lite","gemini-3.5-flash"]},
         {id:"cerebras", name:"Cerebras", dot:"#EF9F27", free:true, stat:"1M tokens/day · no credit card", hint:"csk-...", docs:"https://cloud.cerebras.ai", kf:"cerebras_api_key", mf:"cerebras_model", models:["llama3.1-70b","llama3.1-8b"]},
-        {id:"openrouter", name:"OpenRouter", dot:"#D85A30", free:true, stat:"20+ free models · single key", hint:"sk-or-...", docs:"https://openrouter.ai", kf:"openrouter_api_key", mf:"openrouter_model", models:[]},
+        {id:"openrouter", name:"OpenRouter", dot:"#D85A30", free:true, stat:"20+ free models · single key", hint:"sk-or-...", docs:"https://openrouter.ai", kf:"openrouter_api_key", mf:"openrouter_model", models:["openrouter/free"]},
         {id:"mistral", name:"Mistral", dot:"#378ADD", free:true, stat:"No credit card · 256K context", hint:"...", docs:"https://console.mistral.ai", kf:"mistral_api_key", mf:"mistral_model", models:["mistral-small-latest","mistral-medium-latest","codestral-latest"]},
         {id:"claude", name:"Anthropic Claude", dot:"#D4537E", free:false, stat:"Paid · 200K ctx · final fallback", hint:"sk-ant-...", docs:"https://console.anthropic.com", kf:"claude_api_key", mf:"claude_model", models:["claude-haiku-4-5-20251001","claude-sonnet-4-6"]},
     ],

@@ -211,7 +211,8 @@ def test_providers():
             results.append({"provider": p["id"], "status": "pass",
                             "response": (text[:50] or "(connected - empty reply)") + f" [{resp.get('model','')}]"})
         except Exception as e:
-            results.append({"provider": p["id"], "status": "fail", "message": _err_msg(e)})
+            from doc_intelligence.doc_intelligence.llm_engine import explain_provider_error
+            results.append({"provider": p["id"], "status": "fail", "message": explain_provider_error(p["id"], _err_msg(e))})
     return results
 
 
