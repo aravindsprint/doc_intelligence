@@ -218,41 +218,44 @@ def test_providers():
 
 @frappe.whitelist()
 def create_purchase_invoice(doc_name):
-    """Use AI to extract Purchase Invoice fields from AI Document and create a draft PI."""
+    """Read a scanned supplier invoice (AI Document) and return everything the
+    review dialog needs to create a draft Purchase Invoice with no typing:
+    supplier (matched, or to be created), items (matched to Item, or to be
+    created), tax (VAT etc.), currency, numbering series and company."""
     from doc_intelligence.doc_intelligence.llm_engine import llm_call
 
     doc = frappe.get_doc("AI Document", doc_name)
     if doc.status != "Ready":
         frappe.throw("Document must be in Ready status before creating a Purchase Invoice.")
-
     if not doc.raw_text:
         frappe.throw("No raw text found. Please re-process the document first.")
 
-    # Get default company info for context
-    default_company = frappe.defaults.get_global_default("company") or ""
-    
-    prompt = f"""You are an ERPNext expert. Extract Purchase Invoice fields from this invoice document text.
+    company = _pi_default_company()
+
+    prompt = f"""You are an ERPNext expert. Extract Purchase Invoice fields from this supplier invoice text.
 
 Return ONLY a valid JSON object with these exact keys (use null for fields not found):
 {{
-  "supplier_name": "exact supplier/vendor name as shown",
-  "bill_no": "invoice number / bill number",
+  "supplier_name": "the SELLER / supplier / vendor company name exactly as printed (not the buyer / bill-to party)",
+  "bill_no": "the supplier's invoice number",
   "bill_date": "invoice date in YYYY-MM-DD format",
-  "posting_date": "today or invoice date in YYYY-MM-DD format", 
-  "due_date": "due date or payment due date in YYYY-MM-DD format, null if not found",
-  "currency": "currency code like INR, USD etc, default INR",
+  "due_date": "payment due date in YYYY-MM-DD format, null if not stated",
+  "currency": "ISO 4217 code inferred from currency words or symbols (Naira or ₦ = NGN, Rupee or ₹ = INR, US Dollar or $ = USD, Euro = EUR, Pound = GBP); null if unclear",
   "items": [
     {{
-      "item_name": "description of item/service",
+      "item_name": "description of the item or service, without the serial number",
       "qty": numeric_quantity,
-      "rate": numeric_unit_rate,
-      "amount": numeric_total_amount,
-      "uom": "unit like Nos, Kg, Meter etc"
+      "rate": numeric_unit_price_before_tax,
+      "amount": numeric_line_total_before_tax,
+      "uom": "unit like Nos, Ream, Kg, Box (default Nos)"
     }}
   ],
-  "grand_total": numeric_grand_total,
-  "tax_amount": numeric_total_tax_if_any,
-  "remarks": "any additional notes or remarks"
+  "net_total": numeric_subtotal_before_tax,
+  "tax_label": "name of the tax line, e.g. 'VAT 7.5%', null if no tax",
+  "tax_rate": numeric_tax_percentage_or_null,
+  "tax_amount": numeric_total_tax_or_0,
+  "grand_total": numeric_grand_total_including_tax,
+  "remarks": "payment terms or other notes, short"
 }}
 
 Document text:
@@ -263,73 +266,74 @@ Document text:
 Return only the JSON, no explanation."""
 
     settings = frappe.get_single("Doc Intelligence Settings")
-    result = llm_call(prompt, "You are a precise invoice data extractor. Return only valid JSON.", 
-                      settings.max_tokens_per_request or 2000)
+    result = llm_call(prompt, "You are a precise invoice data extractor. Return only valid JSON.",
+                      max(settings.max_tokens_per_request or 2000, 2000))
 
-    # Parse AI response
-    import json, re
-    text = result.get("text", "")
-    # Strip markdown code blocks if present
-    text = re.sub(r"```json\s*|\s*```", "", text).strip()
-    
+    text = re.sub(r"```json\s*|\s*```", "", result.get("text", "")).strip()
     try:
         extracted = json.loads(text)
     except Exception:
         frappe.throw(f"AI could not parse invoice data. Raw response: {text[:500]}")
 
-    # Match supplier using exact-then-fuzzy matching with ambiguity detection,
-    # instead of trusting the first crude LIKE hit.
     from doc_intelligence.doc_intelligence.validation import intelligent_supplier_match, validate_financials
 
-    supplier_name = extracted.get("supplier_name") or ""
+    supplier_name = (extracted.get("supplier_name") or "").strip()
     supplier_match = intelligent_supplier_match(supplier_name)
     matched_supplier = supplier_match["supplier"]
 
-    # Build items list
     items = []
-    for item in (extracted.get("items") or []):
+    for it in (extracted.get("items") or []):
+        name = (it.get("item_name") or "").strip() or "Services"
+        qty = flt(it.get("qty") or 1)
+        rate = flt(it.get("rate")) or (flt(it.get("amount")) / qty if qty else 0)
+        code = _find_item(name)
         items.append({
-            "item_name": item.get("item_name") or "Services",
-            "description": item.get("item_name") or "Services",
-            "qty": float(item.get("qty") or 1),
-            "rate": float(item.get("rate") or item.get("amount") or 0),
-            "amount": float(item.get("amount") or 0),
-            "uom": item.get("uom") or "Nos",
-            "expense_account": frappe.db.get_value("Company", default_company, "default_expense_account") or "",
+            "item_name": name,
+            "description": name,
+            "qty": qty,
+            "rate": rate,
+            "amount": flt(it.get("amount")) or qty * rate,
+            "uom": it.get("uom") or "Nos",
+            "item_code": code,
+            "status": "matched" if code else "new",
         })
-
     if not items:
         items = [{
-            "item_name": "Invoice Amount",
-            "description": f"From document: {doc.title}",
-            "qty": 1,
-            "rate": float(extracted.get("grand_total") or 0),
-            "amount": float(extracted.get("grand_total") or 0),
-            "uom": "Nos",
+            "item_name": "Invoice Amount", "description": f"From document: {doc.title}", "qty": 1,
+            "rate": flt(extracted.get("net_total") or extracted.get("grand_total")),
+            "amount": flt(extracted.get("net_total") or extracted.get("grand_total")),
+            "uom": "Nos", "item_code": None, "status": "new",
         }]
 
-    # Independently recompute totals from the extracted items/tax and flag
-    # any disagreement with the AI-reported grand_total before this ever
-    # reaches a draft Purchase Invoice.
-    validation = validate_financials(
-        items,
-        tax_amount=extracted.get("tax_amount") or 0,
-        grand_total=extracted.get("grand_total") or 0,
-    )
+    tax_amount = flt(extracted.get("tax_amount"))
+    tax_rate = flt(extracted.get("tax_rate"))
+    tax_account = _purchase_tax_account(company) if tax_amount else None
+    tax = {
+        "amount": tax_amount,
+        "rate": tax_rate,
+        "description": extracted.get("tax_label") or (f"VAT {tax_rate:g}%" if tax_rate else "Tax"),
+        "account": tax_account,
+    }
 
-    # Duplicate invoice check — same bill_no already recorded against this
-    # supplier (or unmatched supplier + same bill_no as a softer signal).
+    validation = validate_financials(items, tax_amount=tax_amount, grand_total=extracted.get("grand_total") or 0)
+
     duplicate_of = None
     bill_no = extracted.get("bill_no")
     if bill_no:
-        filters = {"bill_no": bill_no}
+        filters = {"bill_no": bill_no, "docstatus": ["!=", 2]}
         if matched_supplier:
             filters["supplier"] = matched_supplier
-        existing = frappe.db.get_value(
+        duplicate_of = frappe.db.get_value(
             "Purchase Invoice", filters, ["name", "supplier", "grand_total"], as_dict=True
         )
-        if existing:
-            duplicate_of = existing
+
+    series_options, default_series = _pi_naming_series_options()
+    warnings = []
+    if tax_amount and not tax_account:
+        warnings.append(
+            f"No tax account found for {company}, so the {tax['description']} line can't be added. "
+            "Create a Tax-type account (e.g. 'Input VAT') or a default Purchase Taxes and Charges Template."
+        )
 
     return {
         "extracted": extracted,
@@ -337,30 +341,46 @@ Return only the JSON, no explanation."""
         "supplier_name": supplier_name,
         "supplier_match_confidence": supplier_match["confidence"],
         "supplier_multiple_matches": supplier_match["multiple_matches"],
+        "supplier_will_be_created": not matched_supplier and not supplier_match["multiple_matches"] and bool(supplier_name),
         "items": items,
+        "tax": tax,
+        "currency": _resolve_currency(extracted.get("currency"), company),
+        "company": company,
+        "naming_series_options": series_options,
+        "naming_series": default_series,
         "doc_name": doc_name,
         "ai_provider": result.get("provider", ""),
         "validation": validation,
         "duplicate_of": duplicate_of,
+        "warnings": warnings,
     }
 
 
 @frappe.whitelist()
 def create_purchase_invoice_doc(supplier, bill_no, bill_date, posting_date, due_date,
-                                 company, currency, items, remarks, naming_series,
-                                 confirm_duplicate=0):
-    import json
-
+                                 company, currency, items, remarks, naming_series=None,
+                                 confirm_duplicate=0, tax_amount=0, tax_rate=0, tax_description=None,
+                                 tax_account=None):
+    """Create a DRAFT Purchase Invoice. Anything the scan names that doesn't
+    exist yet is created: the supplier (if `supplier` isn't an existing
+    Supplier) and each item (as a non-stock Item). Tax from the scan is added
+    as a Purchase Taxes and Charges row so the draft's total matches the
+    supplier's invoice."""
     if isinstance(items, str):
         items = json.loads(items)
+    company = company or _pi_default_company()
+    created = {"supplier": None, "items": []}
 
-    # Hard safety net: block an exact-duplicate bill_no+supplier unless the
-    # user has explicitly confirmed they want to proceed anyway (the
-    # frontend already warns on this via create_purchase_invoice's
-    # duplicate_of field — this is the server-side backstop).
-    if bill_no and supplier and not frappe.utils.cint(confirm_duplicate):
+    supplier = (supplier or "").strip()
+    if not supplier:
+        frappe.throw("The supplier name is missing from the scan. Enter or pick a supplier.")
+    supplier_doc_name, supplier_created = _resolve_or_create_supplier(supplier)
+    if supplier_created:
+        created["supplier"] = supplier_doc_name
+
+    if bill_no and not cint(confirm_duplicate):
         existing = frappe.db.get_value(
-            "Purchase Invoice", {"bill_no": bill_no, "supplier": supplier}, "name"
+            "Purchase Invoice", {"bill_no": bill_no, "supplier": supplier_doc_name, "docstatus": ["!=", 2]}, "name"
         )
         if existing:
             frappe.throw(
@@ -368,38 +388,187 @@ def create_purchase_invoice_doc(supplier, bill_no, bill_date, posting_date, due_
                 f"supplier ({existing}). Pass confirm_duplicate=1 to create it anyway."
             )
 
-    expense_account = frappe.db.get_value("Company", company, "default_expense_account") or "Cost of Goods Sold - PSS"
-
+    expense_account = _pi_expense_account(company)
     pi_items = []
     for item in items:
-        pi_items.append({
-            "item_name": item.get("item_name") or "Services",
-            "description": item.get("item_name") or "Services",
-            "qty": float(item.get("qty") or 1),
-            "rate": float(item.get("rate") or 0),
-            "uom": item.get("uom") or "Nos",
-            "expense_account": expense_account,
-        })
+        name = (item.get("item_name") or "Services").strip()
+        code = item.get("item_code") or _find_item(name)
+        if code and not frappe.db.exists("Item", code):
+            code = None
+        if not code:
+            code = _create_item(name, item.get("uom") or "Nos", flt(item.get("rate")))
+            created["items"].append(code)
+        row = {
+            "item_code": code,
+            "item_name": name[:140],
+            "description": item.get("description") or name,
+            "qty": flt(item.get("qty") or 1),
+            "rate": flt(item.get("rate") or 0),
+            "uom": _valid_uom(item.get("uom")),
+        }
+        if expense_account:
+            row["expense_account"] = expense_account
+        pi_items.append(row)
 
-    doc = frappe.get_doc({
+    net_total = sum(r["qty"] * r["rate"] for r in pi_items)
+    taxes, tax_note = _pi_tax_rows(company, net_total, flt(tax_amount), flt(tax_rate), tax_description, tax_account)
+
+    series_options, default_series = _pi_naming_series_options()
+    values = {
         "doctype": "Purchase Invoice",
-        "naming_series": naming_series or "PINV26/.#####",
-        "supplier": supplier,
+        "supplier": supplier_doc_name,
         "bill_no": bill_no,
         "bill_date": bill_date,
-        "posting_date": posting_date,
-        "due_date": due_date or posting_date,
+        "posting_date": posting_date or nowdate(),
+        "set_posting_time": 1,
+        "due_date": due_date or posting_date or nowdate(),
         "company": company,
-        "currency": currency or "INR",
+        "currency": _resolve_currency(currency, company),
         "items": pi_items,
-        "custom_pending_remarks": remarks or "Created via Doc Intelligence",
-    })
+        "taxes": taxes,
+        "remarks": remarks or "Created via Doc Intelligence",
+    }
+    series = naming_series if naming_series in series_options else default_series
+    if series:
+        values["naming_series"] = series
+    if frappe.get_meta("Purchase Invoice").has_field("custom_pending_remarks"):
+        values["custom_pending_remarks"] = remarks or "Created via Doc Intelligence"
+
+    doc = frappe.get_doc(values)
     doc.insert(ignore_mandatory=True)
     # Commits immediately after insert() so the newly-created draft record is
     # durably saved before the API response returns and the frontend navigates
     # straight to it.
     frappe.db.commit()  # nosemgrep: frappe-manual-commit
-    return {"name": doc.name, "doctype": "Purchase Invoice"}
+    return {
+        "name": doc.name,
+        "doctype": "Purchase Invoice",
+        "grand_total": doc.grand_total,
+        "currency": doc.currency,
+        "created": created,
+        "warnings": [tax_note] if tax_note else [],
+    }
+
+
+# ---- Purchase Invoice helpers ----
+
+def _pi_default_company():
+    return (frappe.defaults.get_user_default("Company")
+            or frappe.defaults.get_global_default("company")
+            or frappe.db.get_value("Company", {}, "name"))
+
+
+def _resolve_currency(code, company):
+    """The scanned currency if it's a real, enabled Currency, else the company's."""
+    code = (code or "").strip().upper()
+    if code and frappe.db.get_value("Currency", code, "enabled"):
+        return code
+    return frappe.get_cached_value("Company", company, "default_currency") if company else None
+
+
+def _pi_naming_series_options():
+    """The site's own Purchase Invoice series (including any customisation),
+    and its default — never a hard-coded one from another installation."""
+    field = frappe.get_meta("Purchase Invoice").get_field("naming_series")
+    if not field:
+        return [], None
+    options = [o.strip() for o in (field.options or "").split("\n") if o.strip()]
+    default = field.default if field.default in options else (options[0] if options else None)
+    return options, default
+
+
+def _pi_expense_account(company):
+    """Company default expense account, else its Cost of Goods Sold account.
+    None lets ERPNext fall back to item / item-group defaults."""
+    if not company:
+        return None
+    return (frappe.get_cached_value("Company", company, "default_expense_account")
+            or frappe.db.get_value("Account", {"company": company, "account_type": "Cost of Goods Sold",
+                                               "is_group": 0, "disabled": 0}, "name"))
+
+
+def _purchase_tax_account(company):
+    """Account to post scanned purchase tax (e.g. VAT) to: the default Purchase
+    Taxes and Charges Template's first account, else a Tax account whose name
+    mentions input VAT / VAT, else any Tax account of the company."""
+    if not company:
+        return None
+    template = frappe.db.get_value("Purchase Taxes and Charges Template",
+                                   {"company": company, "is_default": 1, "disabled": 0}, "name")
+    if template:
+        acct = frappe.db.get_value("Purchase Taxes and Charges", {"parent": template,
+                                   "parenttype": "Purchase Taxes and Charges Template"}, "account_head",
+                                   order_by="idx asc")
+        if acct:
+            return acct
+    accounts = frappe.get_all("Account", filters={"company": company, "account_type": "Tax", "is_group": 0,
+                                                  "disabled": 0}, fields=["name", "account_name"],
+                              order_by="name asc")
+    for words in (("input", "vat"), ("vat",), ("input",)):
+        for a in accounts:
+            label = f"{a.name} {a.account_name}".lower()
+            if all(w in label for w in words):
+                return a.name
+    return accounts[0].name if accounts else None
+
+
+def _pi_tax_rows(company, net_total, tax_amount, tax_rate, description, account=None):
+    """One 'Add' tax row reproducing the supplier's tax. Uses the percentage
+    when it reproduces the printed amount (to within 1 unit), otherwise the
+    printed amount as an Actual charge. Returns (rows, warning_or_None)."""
+    if not tax_amount and not tax_rate:
+        return [], None
+    if account and not frappe.db.exists("Account", {"name": account, "company": company}):
+        account = None
+    account = account or _purchase_tax_account(company)
+    label = description or (f"VAT {tax_rate:g}%" if tax_rate else "Tax")
+    if not account:
+        return [], (f"{label} ({tax_amount:,.2f}) was not added: no tax account exists for {company}. "
+                    "Add it on the invoice's Taxes table before submitting.")
+    row = {"category": "Total", "add_deduct_tax": "Add", "account_head": account, "description": label}
+    if tax_rate and (not tax_amount or abs(net_total * tax_rate / 100 - tax_amount) <= 1):
+        row.update({"charge_type": "On Net Total", "rate": tax_rate})
+    else:
+        row.update({"charge_type": "Actual", "tax_amount": tax_amount})
+    cost_center = frappe.get_cached_value("Company", company, "cost_center")
+    if cost_center:
+        row["cost_center"] = cost_center
+    return [row], None
+
+
+def _resolve_or_create_supplier(name):
+    """(supplier docname, created?) — an existing Supplier by ID or by a
+    confident name match, else a new Supplier named as on the invoice."""
+    if frappe.db.exists("Supplier", name):
+        return name, False
+    from doc_intelligence.doc_intelligence.validation import intelligent_supplier_match
+
+    match = intelligent_supplier_match(name)
+    if match["supplier"] and not match["multiple_matches"]:
+        return match["supplier"], False
+    if match["multiple_matches"]:
+        frappe.throw(f"Several existing suppliers look like '{name}'. Pick the right one in the Supplier field.")
+    if not frappe.has_permission("Supplier", "create"):
+        frappe.throw(f"Supplier '{name}' doesn't exist yet and you don't have permission to create suppliers.")
+    supplier = frappe.get_doc({
+        "doctype": "Supplier",
+        "supplier_name": name[:140],
+        "supplier_group": _default_supplier_group(),
+        "supplier_type": "Company",
+    })
+    supplier.insert()
+    return supplier.name, True
+
+
+def _default_supplier_group():
+    """Buying Settings' default supplier group, else a non-group one."""
+    group = frappe.db.get_single_value("Buying Settings", "supplier_group")
+    if group and frappe.db.exists("Supplier Group", group):
+        return group
+    return (frappe.db.get_value("Supplier Group", {"is_group": 0}, "name")
+            or _default_group("Supplier Group", "All Supplier Groups"))
+
+
 # =====================================================================
 # ENTITY CREATE ACTIONS  —  append to:
 #   apps/doc_intelligence/doc_intelligence/doc_intelligence/api/__init__.py
@@ -1012,7 +1181,7 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
         row = {
             "item_code": code,
             "qty": flt(it.get("qty") or 1),
-            "uom": it.get("uom") or "Nos",
+            "uom": _valid_uom(it.get("uom")),
         }
         # rate applies to buying/selling txns; Material Request has no rate
         if txn_type != "Material Request":
@@ -1086,9 +1255,24 @@ def _find_item(name):
     return rows[0].name if rows else None
 
 
+def _valid_uom(uom):
+    """An existing UOM for a unit read off a document ('Ream', 'pcs', 'NOS'),
+    matched case-insensitively; 'Nos' when ERPNext has no such unit, so an
+    unusual unit on a scan never blocks the record."""
+    uom = (uom or "").strip()
+    if uom:
+        if frappe.db.exists("UOM", uom):
+            return uom
+        match = frappe.db.get_value("UOM", {"uom_name": ["like", uom]}, "name")
+        if match:
+            return match
+    return "Nos" if frappe.db.exists("UOM", "Nos") else (frappe.db.get_value("UOM", {}, "name") or "Nos")
+
+
 def _create_item(name, uom="Nos", rate=0):
     """Create a minimal non-stock Item so it can be used on a transaction line."""
     name = (name or "Item").strip()
+    uom = _valid_uom(uom)
     doc = frappe.get_doc({
         "doctype": "Item",
         "item_code": name[:140],

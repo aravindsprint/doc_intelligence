@@ -53,6 +53,10 @@
             <div class="di-risk-detail">Matched by similarity ({{ supplierMatchConfidence }}% confidence) — verify this is correct.</div>
           </div>
 
+          <div v-for="(w, wi) in piWarnings" :key="'w' + wi" class="di-risk-banner risk-high">
+            <div class="di-risk-detail">{{ w }}</div>
+          </div>
+
           <div v-if="piDuplicate" class="di-risk-banner risk-high">
             <strong>⚠ Possible duplicate invoice</strong>
             <div class="di-risk-detail">
@@ -181,7 +185,7 @@
         <template v-else-if="mode === 'pi' || mode === 'txn'">
           <div class="di-form-grid">
             <div v-if="mode === 'pi'">
-              <label class="di-label">Supplier {{ header.matched_supplier ? '(matched)' : '(will create if new)' }}</label>
+              <label class="di-label">Supplier {{ header.matched_supplier ? '(matched)' : '(new — will be created)' }}</label>
               <LinkField
                 v-model="header.supplier_name"
                 doctype="Supplier"
@@ -227,7 +231,12 @@
             <thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>UOM</th><th></th></tr></thead>
             <tbody>
               <tr v-for="(it, i) in items" :key="i">
-                <td><input v-model="it.item_name" class="di-input" /></td>
+                <td>
+                  <input v-model="it.item_name" class="di-input" @input="it.item_code = null; it.status = 'new'" />
+                  <div v-if="mode === 'pi'" class="di-item-status" :class="it.status === 'matched' ? 'ok' : 'new'">
+                    {{ it.status === 'matched' ? `✓ Item ${it.item_code}` : 'New item will be created' }}
+                  </div>
+                </td>
                 <td><input v-model.number="it.qty" type="number" class="di-input" /></td>
                 <td><input v-model.number="it.rate" type="number" class="di-input" /></td>
                 <td><input v-model="it.uom" class="di-input" /></td>
@@ -236,6 +245,19 @@
             </tbody>
           </table>
           <button class="di-btn secondary" style="margin-top:8px" @click="items.push({ item_name:'', qty:1, rate:0, uom:'Nos' })">+ Add line</button>
+
+          <div v-if="mode === 'pi'" class="di-pi-totals">
+            <div><span>Net total</span><span>{{ fmtMoney(piNetTotal) }}</span></div>
+            <div v-if="piTax.amount || piTax.rate">
+              <span>
+                {{ piTax.description || 'Tax' }}
+                <small v-if="piTax.account">posts to {{ piTax.account }}</small>
+                <small v-else class="warn">no tax account found — will be skipped</small>
+              </span>
+              <input v-model.number="piTax.amount" type="number" class="di-input di-tax-input" @input="piTax.rate = 0" />
+            </div>
+            <div class="grand"><span>Grand total</span><span>{{ fmtMoney(piNetTotal + (piTax.account ? Number(piTax.amount || 0) : 0)) }}</span></div>
+          </div>
         </template>
 
         <div class="di-modal-actions">
@@ -272,6 +294,14 @@
         <div class="di-success">
           <div class="di-success-icon">✓</div>
           <div>Created <strong>{{ created.name }}</strong> ({{ created.doctype }})</div>
+          <div v-if="created.grand_total !== undefined" class="di-created-extra">
+            Draft total {{ fmtMoney(created.grand_total) }}
+            <template v-if="created.created && created.created.supplier"> · new supplier {{ created.created.supplier }}</template>
+            <template v-if="created.created && created.created.items && created.created.items.length"> · {{ created.created.items.length }} new item(s)</template>
+          </div>
+          <div v-for="(w, wi) in (created.warnings || [])" :key="'cw' + wi" class="di-risk-banner risk-high" style="margin-top:8px">
+            <div class="di-risk-detail">{{ w }}</div>
+          </div>
         </div>
         <div class="di-modal-actions">
           <button class="di-btn secondary" @click="close">Close</button>
@@ -358,6 +388,15 @@ const created = ref(null)
 const piValidation = ref(null)
 const piDuplicate = ref(null)
 const supplierMatchConfidence = ref(null)
+const piTax = ref({ amount: 0, rate: 0, description: '', account: null })
+const piSeries = ref(null)
+const piWarnings = ref([])
+const piNetTotal = computed(() => items.value.reduce((t, it) => t + Number(it.qty || 0) * Number(it.rate || 0), 0))
+function fmtMoney(v) {
+  const cur = header.value.currency
+  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur }).format(Number(v || 0)) }
+  catch { return `${cur || ''} ${Number(v || 0).toFixed(2)}` }
+}
 const supplierMultipleMatches = ref(false)
 const confirmDuplicate = ref(false)
 
@@ -399,11 +438,14 @@ async function extract() {
         bill_date: res.extracted?.bill_date,
         posting_date: res.extracted?.posting_date,
         due_date: res.extracted?.due_date,
-        currency: res.extracted?.currency || 'INR',
+        currency: res.currency || res.extracted?.currency || '',
         remarks: res.extracted?.remarks,
-        company: companies.value[0]?.name || ''
+        company: res.company || companies.value[0]?.name || ''
       }
       items.value = res.items || []
+      piTax.value = { amount: 0, rate: 0, description: '', account: null, ...(res.tax || {}) }
+      piSeries.value = res.naming_series || null
+      piWarnings.value = res.warnings || []
       piValidation.value = res.validation || null
       piDuplicate.value = res.duplicate_of || null
       supplierMatchConfidence.value = res.supplier_match_confidence ?? null
@@ -495,8 +537,12 @@ async function createRecord() {
         currency: header.value.currency,
         items: items.value,
         remarks: header.value.remarks,
-        naming_series: 'PINV26/.#####',
-        confirm_duplicate: confirmDuplicate.value ? 1 : 0
+        naming_series: piSeries.value,
+        confirm_duplicate: confirmDuplicate.value ? 1 : 0,
+        tax_amount: piTax.value.amount || 0,
+        tax_rate: piTax.value.rate || 0,
+        tax_description: piTax.value.description || '',
+        tax_account: piTax.value.account || ''
       })
     } else if (mode.value === 'entity') {
       res = await api.createEntityDoc(target.value, fields.value)
@@ -571,4 +617,14 @@ async function createRecord() {
   width: 40px; height: 40px; border-radius: 50%; background: #dcfce7; color: #166534;
   display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 700;
 }
+.di-item-status { font-size: 11px; margin-top: 2px; }
+.di-item-status.ok { color: #15803d; }
+.di-item-status.new { color: #b45309; }
+.di-pi-totals { margin-top: 12px; border-top: 1px solid var(--di-border, #e5e7eb); padding-top: 8px; font-size: 13px; }
+.di-pi-totals > div { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 3px 0; }
+.di-pi-totals small { display: block; color: var(--di-muted, #64748b); font-size: 11px; }
+.di-pi-totals small.warn { color: #b91c1c; }
+.di-pi-totals .grand { font-weight: 700; }
+.di-tax-input { max-width: 160px; text-align: right; }
+.di-created-extra { font-size: 12px; color: var(--di-muted, #64748b); margin-top: 4px; }
 </style>
