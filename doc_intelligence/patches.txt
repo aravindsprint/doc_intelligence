@@ -1,5 +1,7 @@
-# Add patches here as:
-# doc_intelligence.patches.patch_module.execute
+[pre_model_sync]
+# Patches added here run before doctype changes are synced.
+# Add patches as: doc_intelligence.patches.patch_module
 
 [post_model_sync]
+# Patches added here run after doctype changes are synced.
 doc_intelligence.patches.replace_retired_llm_models
