@@ -47,8 +47,8 @@
    "fieldname": "gemini_model",
    "label": "Gemini Model",
    "fieldtype": "Data",
-   "default": "gemini-2.5-flash",
-   "description": "Free text \u2014 enter any current model ID for this provider. Example options seen previously: gemini-2.5-flash, gemini-2.0-flash, gemini-1.5-flash"
+   "default": "gemini-flash-lite-latest",
+   "description": "Free text \u2014 enter any current model ID for this provider. Examples: gemini-flash-lite-latest (always the newest Flash-Lite), gemini-flash-latest, gemini-3.5-flash"
   },
   {
    "fieldname": "sb_cerebras",
@@ -81,7 +81,7 @@
    "fieldname": "openrouter_model",
    "label": "OpenRouter Model",
    "fieldtype": "Data",
-   "default": "meta-llama/llama-3.3-70b-instruct:free"
+   "default": "openrouter/free"
   },
   {
    "fieldname": "sb_mistral",

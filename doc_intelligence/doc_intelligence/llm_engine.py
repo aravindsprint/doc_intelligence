@@ -28,6 +28,23 @@ class _RateLimitError(Exception):
     pass
 
 
+def explain_provider_error(provider_id, message):
+    """Add a plain-English next step to provider errors that mean 'fix your
+    account', not 'fix the app' — shown on the Test All Providers screen."""
+    m = str(message or "")
+    low = m.lower()
+    if "http 404" in low and ("model" in low or "no longer available" in low or "unavailable" in low):
+        return ("This model has been retired by the provider. Pick a current one with 'Refresh models', "
+                "or clear the model field to use the built-in default. | " + m)
+    if "http 402" in low or "billing" in low or "subscription" in low:
+        return ("The provider account needs billing or a plan activated before the API can be used "
+                "(e.g. Mistral: activate the free Experiment plan in console.mistral.ai). | " + m)
+    if "insufficient_quota" in low or ("credit" in low and "http 429" in low):
+        return ("The provider account has no credits left. Add credits in its billing page, or leave it "
+                "blank and use a free provider such as Groq. | " + m)
+    return m
+
+
 class _ProviderError(Exception):
     pass
 
@@ -186,9 +203,37 @@ def _log_provider_call(provider_id, success, tokens, error=None):
         pass
 
 
+def _is_retired_model_error(err, model, provider):
+    """True when a provider answered 404 for a saved model ID that isn't the
+    built-in default — i.e. the model was retired or renamed (Gemini retires
+    versions; OpenRouter moves free models to paid slugs). The caller then
+    retries once with the provider's default model, which is a moving alias
+    ("gemini-flash-lite-latest", "openrouter/free") that stays valid."""
+    return "HTTP 404" in str(err) and model and model != provider["default_model"]
+
+
+def _note_retired_model(provider, model):
+    frappe.log_error(
+        f"{provider['id']}: model '{model}' is no longer available, so '{provider['default_model']}' was used "
+        f"instead. Update the {provider['id']} model in LLM Provider Settings.",
+        "Doc Intelligence: retired model",
+    )
+
+
 def _call_openai_compat(provider, prompt, system, max_tokens, settings, timeout=90, retries=1):
-    key = _clean_key(provider.get("_override_key") or provider.get("_key")) or _get_key(settings, provider["key_field"])
     model = getattr(settings, provider["model_field"], None) or provider["default_model"]
+    try:
+        return _call_openai_compat_model(provider, model, prompt, system, max_tokens, settings, timeout, retries)
+    except _ProviderError as e:
+        if not _is_retired_model_error(e, model, provider):
+            raise
+        _note_retired_model(provider, model)
+        return _call_openai_compat_model(provider, provider["default_model"], prompt, system, max_tokens,
+                                         settings, timeout, retries)
+
+
+def _call_openai_compat_model(provider, model, prompt, system, max_tokens, settings, timeout=90, retries=1):
+    key = _clean_key(provider.get("_override_key") or provider.get("_key")) or _get_key(settings, provider["key_field"])
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],

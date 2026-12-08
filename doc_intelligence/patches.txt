@@ -1,2 +1,5 @@
 # Add patches here as:
 # doc_intelligence.patches.patch_module.execute
+
+[post_model_sync]
+doc_intelligence.patches.replace_retired_llm_models
