@@ -84,6 +84,10 @@
             </div>
           </div>
 
+          <div v-for="(w, wi) in piWarnings" :key="'tw' + wi" class="di-risk-banner risk-high">
+            <div class="di-risk-detail">{{ w }}</div>
+          </div>
+
           <div v-if="partyMultipleMatches" class="di-risk-banner risk-high">
             <strong>⚠ Multiple similar {{ header.party_type }}s found</strong>
             <div class="di-risk-detail">
@@ -195,7 +199,7 @@
               />
             </div>
             <div v-else-if="header.party_type">
-              <label class="di-label">{{ header.party_type }} {{ header.matched_party ? '(matched)' : '(will create if new)' }}</label>
+              <label class="di-label">{{ header.party_type }} {{ header.matched_party ? '(matched)' : '(new — will be created)' }}</label>
               <LinkField
                 v-model="header.party_name"
                 :doctype="header.party_type"
@@ -233,7 +237,7 @@
               <tr v-for="(it, i) in items" :key="i">
                 <td>
                   <input v-model="it.item_name" class="di-input" @input="it.item_code = null; it.status = 'new'" />
-                  <div v-if="mode === 'pi'" class="di-item-status" :class="it.status === 'matched' ? 'ok' : 'new'">
+                  <div v-if="mode === 'pi' || mode === 'txn'" class="di-item-status" :class="it.status === 'matched' ? 'ok' : 'new'">
                     {{ it.status === 'matched' ? `✓ Item ${it.item_code}` : 'New item will be created' }}
                   </div>
                 </td>
@@ -246,7 +250,7 @@
           </table>
           <button class="di-btn secondary" style="margin-top:8px" @click="items.push({ item_name:'', qty:1, rate:0, uom:'Nos' })">+ Add line</button>
 
-          <div v-if="mode === 'pi'" class="di-pi-totals">
+          <div v-if="mode === 'pi' || (mode === 'txn' && target !== 'Material Request')" class="di-pi-totals">
             <div><span>Net total</span><span>{{ fmtMoney(piNetTotal) }}</span></div>
             <div v-if="piTax.amount || piTax.rate">
               <span>
@@ -483,11 +487,13 @@ async function extract() {
         matched_party: res.matched_party,
         transaction_date: res.extracted?.transaction_date,
         valid_till: res.extracted?.valid_till,
-        currency: res.extracted?.currency || 'INR',
+        currency: res.currency || res.extracted?.currency || '',
         remarks: res.extracted?.remarks,
-        company: companies.value[0]?.name || ''
+        company: res.company || companies.value[0]?.name || ''
       }
       items.value = res.items || []
+      piTax.value = { amount: 0, rate: 0, description: '', account: null, ...(res.tax || {}) }
+      piWarnings.value = res.warnings || []
       txnValidation.value = res.validation || null
       txnDuplicate.value = res.duplicate_of || null
       partyMatchConfidence.value = res.party_match_confidence ?? null
@@ -556,7 +562,11 @@ async function createRecord() {
           currency: header.value.currency,
           transaction_date: header.value.transaction_date,
           valid_till: header.value.valid_till,
-          required_by: header.value.valid_till
+          required_by: header.value.valid_till,
+          tax_amount: piTax.value.amount || 0,
+          tax_rate: piTax.value.rate || 0,
+          tax_description: piTax.value.description || '',
+          tax_account: piTax.value.account || ''
         },
         items.value,
         confirmDuplicate.value ? 1 : 0

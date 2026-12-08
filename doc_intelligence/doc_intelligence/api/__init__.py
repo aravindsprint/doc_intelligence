@@ -560,6 +560,81 @@ def _resolve_or_create_supplier(name):
     return supplier.name, True
 
 
+def _resolve_or_create_party(doctype, name):
+    """(docname, created?) for a Supplier or Customer named on a document."""
+    if doctype == "Supplier":
+        return _resolve_or_create_supplier(name)
+    if frappe.db.exists(doctype, name):
+        return name, False
+    from doc_intelligence.doc_intelligence.validation import intelligent_entity_match
+
+    match = intelligent_entity_match(doctype, "customer_name", name)
+    if match["match"] and not match["multiple_matches"]:
+        return match["match"], False
+    if match["multiple_matches"]:
+        frappe.throw(f"Several existing customers look like '{name}'. Pick the right one.")
+    if not frappe.has_permission(doctype, "create"):
+        frappe.throw(f"Customer '{name}' doesn't exist yet and you don't have permission to create customers.")
+    customer = frappe.get_doc({
+        "doctype": "Customer",
+        "customer_name": name[:140],
+        "customer_type": "Company",
+        "customer_group": (frappe.db.get_single_value("Selling Settings", "customer_group")
+                           or frappe.db.get_value("Customer Group", {"is_group": 0}, "name")),
+        "territory": (frappe.db.get_single_value("Selling Settings", "territory")
+                      or frappe.db.get_value("Territory", {"is_group": 0}, "name")),
+    })
+    customer.insert()
+    return customer.name, True
+
+
+def _txn_tax_account(txn_type, company):
+    """Purchase tax account for Purchase Orders, sales tax account for
+    Quotations / Sales Orders (default template first, then a VAT account)."""
+    if txn_type == "Purchase Order":
+        return _purchase_tax_account(company)
+    template = frappe.db.get_value("Sales Taxes and Charges Template",
+                                   {"company": company, "is_default": 1, "disabled": 0}, "name")
+    if template:
+        acct = frappe.db.get_value("Sales Taxes and Charges", {"parent": template,
+                                   "parenttype": "Sales Taxes and Charges Template"}, "account_head",
+                                   order_by="idx asc")
+        if acct:
+            return acct
+    accounts = frappe.get_all("Account", filters={"company": company, "account_type": "Tax", "is_group": 0,
+                                                  "disabled": 0}, fields=["name", "account_name"],
+                              order_by="name asc")
+    for words in (("output", "vat"), ("vat",), ("output",)):
+        for a in accounts:
+            if all(w in f"{a.name} {a.account_name}".lower() for w in words):
+                return a.name
+    return accounts[0].name if accounts else None
+
+
+def _txn_tax_rows(txn_type, company, net_total, tax_amount, tax_rate, description, account=None):
+    """Tax rows for a Purchase Order (purchase taxes) or Quotation / Sales
+    Order (sales taxes) reproducing the tax printed on the document."""
+    if txn_type == "Purchase Order":
+        return _pi_tax_rows(company, net_total, tax_amount, tax_rate, description, account)
+    if not tax_amount and not tax_rate:
+        return [], None
+    if account and not frappe.db.exists("Account", {"name": account, "company": company}):
+        account = None
+    account = account or _txn_tax_account(txn_type, company)
+    label = description or (f"VAT {tax_rate:g}%" if tax_rate else "Tax")
+    if not account:
+        return [], f"{label} ({tax_amount:,.2f}) was not added: no tax account exists for {company}."
+    row = {"account_head": account, "description": label}
+    if tax_rate and (not tax_amount or abs(net_total * tax_rate / 100 - tax_amount) <= 1):
+        row.update({"charge_type": "On Net Total", "rate": tax_rate})
+    else:
+        row.update({"charge_type": "Actual", "tax_amount": tax_amount})
+    cost_center = frappe.get_cached_value("Company", company, "cost_center")
+    if cost_center:
+        row["cost_center"] = cost_center
+    return [row], None
+
+
 def _default_supplier_group():
     """Buying Settings' default supplier group, else a non-group one."""
     group = frappe.db.get_single_value("Buying Settings", "supplier_group")
@@ -1029,16 +1104,21 @@ Return ONLY a valid JSON object with these exact keys (use null when a value is 
   {party_line}
   "transaction_date": "document date in YYYY-MM-DD, else null",
   "valid_till": "validity / delivery / required-by date in YYYY-MM-DD, else null",
-  "currency": "currency code like INR/USD, default INR",
+  "currency": "ISO 4217 code inferred from currency words or symbols (Naira or ₦ = NGN, Rupee or ₹ = INR, US Dollar or $ = USD, Euro = EUR, Pound = GBP); null if unclear",
   "items": [
     {{
-      "item_name": "name/description of the item or service",
+      "item_name": "item name only, without serial number or pack size (e.g. 'Wheat Flour')",
+      "specification": "pack size / specification column if present (e.g. '50kg bags'), else null",
       "qty": numeric_quantity,
-      "rate": numeric_unit_rate,
-      "uom": "unit like Nos, Kg, Meter (default Nos)"
+      "rate": numeric_unit_rate_before_tax,
+      "uom": "the unit the quantity counts, singular (Bag, Carton, Keg, Nos, Kg); default Nos"
     }}
   ],
-  "grand_total": numeric_total_if_present,
+  "net_total": numeric_subtotal_before_tax_if_present,
+  "tax_label": "name of the tax line, e.g. 'VAT 7.5%', null if no tax",
+  "tax_rate": numeric_tax_percentage_or_null,
+  "tax_amount": numeric_total_tax_or_0,
+  "grand_total": numeric_grand_total_including_tax_if_present,
   "remarks": "any notes / terms, else null"
 }}
 
@@ -1096,20 +1176,32 @@ def extract_transaction(doc_name, txn_type):
     item_preview = []
     for it in (extracted.get("items") or []):
         name = (it.get("item_name") or "").strip() or "Item"
+        spec = (it.get("specification") or "").strip()
         code = _find_item(name)
         item_preview.append({
             "item_name": name,
+            "description": f"{name} ({spec})" if spec else name,
             "qty": float(it.get("qty") or 1),
             "rate": float(it.get("rate") or 0),
-            "uom": it.get("uom") or "Nos",
+            "uom": _valid_uom(it.get("uom")),
             "item_code": code,                 # None => will be created
             "status": "matched" if code else "new",
         })
 
-    # Independently recompute totals from the extracted items and flag any
-    # disagreement with the AI-reported grand_total. No separate tax figure
-    # is extracted for transactions (unlike Purchase Invoice), so tax=0.
-    validation = validate_financials(item_preview, tax_amount=0, grand_total=extracted.get("grand_total") or 0)
+    company = _pi_default_company()
+    tax_amount = flt(extracted.get("tax_amount"))
+    tax_rate = flt(extracted.get("tax_rate"))
+    tax = {"amount": tax_amount, "rate": tax_rate,
+           "description": extracted.get("tax_label") or (f"VAT {tax_rate:g}%" if tax_rate else "Tax"),
+           "account": _txn_tax_account(txn_type, company) if (tax_amount or tax_rate) and txn_type != "Material Request" else None}
+
+    # Independently recompute totals (lines + tax) and flag any disagreement
+    # with the total printed on the document.
+    validation = validate_financials(item_preview, tax_amount=tax_amount if txn_type != "Material Request" else 0,
+                                     grand_total=extracted.get("grand_total") or 0)
+    warnings = []
+    if (tax_amount or tax_rate) and txn_type != "Material Request" and not tax["account"]:
+        warnings.append(f"No tax account found for {company}, so the {tax['description']} line can't be added.")
 
     # Soft duplicate check — only meaningful once a party actually matched
     # an existing record (a brand-new party can't have a prior transaction).
@@ -1133,7 +1225,12 @@ def extract_transaction(doc_name, txn_type):
         "party_match_confidence": party_match_confidence,
         "party_multiple_matches": party_multiple_matches,
         "party_name": party_name,
+        "party_will_be_created": bool(cfg["match_dt"] and party_name and not matched_party and not party_multiple_matches),
         "items": item_preview,
+        "tax": tax,
+        "currency": _resolve_currency(extracted.get("currency"), company),
+        "company": company,
+        "warnings": warnings,
         "doc_name": doc_name,
         "ai_provider": result.get("provider", ""),
         "validation": validation,
@@ -1152,7 +1249,18 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
         items = json.loads(items)
 
     cfg = _TXN_CONFIG[txn_type]
-    company = header.get("company") or frappe.defaults.get_default("company")
+    company = header.get("company") or _pi_default_company()
+    created = {"party": None, "items": []}
+
+    # A party named on the document that isn't in ERPNext yet is created, so
+    # nothing has to be set up by hand first.
+    if cfg["match_dt"]:
+        party = (header.get("party") or "").strip()
+        if not party:
+            frappe.throw(f"The {cfg['match_dt'].lower()} name is missing from the scan. Enter or pick one.")
+        header["party"], was_created = _resolve_or_create_party(cfg["match_dt"], party)
+        if was_created:
+            created["party"] = header["party"]
 
     # Hard safety net: block an exact-duplicate party+date combination unless
     # explicitly confirmed. Only checked when the party is an existing
@@ -1176,13 +1284,18 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
     resolved = []
     for it in items:
         code = it.get("item_code") or _find_item(it.get("item_name"))
+        if code and not frappe.db.exists("Item", code):
+            code = None
         if not code:
             code = _create_item(it.get("item_name"), it.get("uom") or "Nos", flt(it.get("rate")))
+            created["items"].append(code)
         row = {
             "item_code": code,
             "qty": flt(it.get("qty") or 1),
             "uom": _valid_uom(it.get("uom")),
         }
+        if it.get("description"):
+            row["description"] = it["description"]
         # rate applies to buying/selling txns; Material Request has no rate
         if txn_type != "Material Request":
             row["rate"] = flt(it.get("rate") or 0)
@@ -1194,9 +1307,15 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
     base = {
         "doctype": txn_type,
         "company": company,
-        "currency": header.get("currency") or "INR",
         "items": resolved,
     }
+    tax_note = None
+    if txn_type != "Material Request":
+        base["currency"] = _resolve_currency(header.get("currency"), company)
+        net_total = sum(flt(r["qty"]) * flt(r.get("rate")) for r in resolved)
+        base["taxes"], tax_note = _txn_tax_rows(
+            txn_type, company, net_total, flt(header.get("tax_amount")), flt(header.get("tax_rate")),
+            header.get("tax_description"), header.get("tax_account"))
 
     if txn_type == "Quotation":
         base.update({
@@ -1231,7 +1350,8 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
     # durably saved before the API response returns and the frontend navigates
     # straight to it.
     frappe.db.commit()  # nosemgrep: frappe-manual-commit
-    return {"name": doc.name, "doctype": txn_type}
+    return {"name": doc.name, "doctype": txn_type, "grand_total": doc.get("grand_total"),
+            "currency": doc.get("currency"), "created": created, "warnings": [tax_note] if tax_note else []}
 
 
 # ---- Item resolution helpers ----
@@ -1241,18 +1361,12 @@ def _find_item(name):
     if not name:
         return None
     name = name.strip()
-    # exact code
+    # exact code, then exact item name (MariaDB compares case-insensitively).
+    # No "contains" matching: it paired "Wheat Flour" with an existing
+    # "Whole Wheat Flour", and "Sugar" with "Brown Sugar".
     if frappe.db.exists("Item", name):
         return name
-    # by item_name (exact, then fuzzy)
-    row = frappe.db.get_value("Item", {"item_name": name}, "name")
-    if row:
-        return row
-    rows = frappe.db.sql(
-        "SELECT name FROM `tabItem` WHERE item_name LIKE %s LIMIT 1",
-        f"%{name[:40]}%", as_dict=True,
-    )
-    return rows[0].name if rows else None
+    return frappe.db.get_value("Item", {"item_name": name, "disabled": 0}, "name")
 
 
 def _valid_uom(uom):
@@ -1263,9 +1377,12 @@ def _valid_uom(uom):
     if uom:
         if frappe.db.exists("UOM", uom):
             return uom
-        match = frappe.db.get_value("UOM", {"uom_name": ["like", uom]}, "name")
-        if match:
-            return match
+        for candidate in (uom, uom[:-1] if uom.lower().endswith("s") else None):
+            if not candidate:
+                continue
+            match = frappe.db.get_value("UOM", {"uom_name": ["like", candidate]}, "name")
+            if match:
+                return match
     return "Nos" if frappe.db.exists("UOM", "Nos") else (frappe.db.get_value("UOM", {}, "name") or "Nos")
 
 
