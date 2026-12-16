@@ -20,6 +20,7 @@ to run on every extraction.
 """
 
 import difflib
+import re
 import frappe
 
 
@@ -78,59 +79,73 @@ def validate_financials(items, tax_amount=0, grand_total=0, tolerance_percent=0.
     }
 
 
+# Words that say what kind of organisation a party is, not which one. They
+# make unrelated names look alike ("AB & Co Limited" vs "ABC LIMITED") and
+# make the same company look different ("Ltd" vs "Limited").
+_NAME_NOISE = {
+    "limited", "ltd", "plc", "llc", "inc", "incorporated", "corp", "corporation",
+    "company", "co", "and", "the", "of", "nig", "nigeria", "enterprise", "enterprises",
+    "ventures", "intl", "international", "pvt", "private", "gmbh", "sa", "bv",
+}
+
+
+def normalise_party_name(name):
+    """Comparable form of a company/person name: lower case, '&' read as
+    'and', punctuation dropped, and legal-form words ('Ltd', 'Limited', 'Co',
+    'Plc', ...) removed. 'AB & Co. Ltd' -> 'ab'; 'ABC LIMITED' -> 'abc'."""
+    text = re.sub(r"[^a-z0-9]+", " ", (name or "").lower().replace("&", " and "))
+    words = [w for w in text.split() if w not in _NAME_NOISE]
+    return " ".join(words) if words else " ".join(text.split())
+
+
 def intelligent_entity_match(doctype, name_field, detected_name):
     """
-    Generic version of intelligent_supplier_match — matches an AI-extracted
-    name string against existing records of *any* doctype/name field
-    (Item/item_name, Customer/customer_name, Employee/employee_name, etc).
+    Match a name read off a document to an existing record (Supplier,
+    Customer, Item, Employee, ...).
 
-    Same exact-then-fuzzy-with-ambiguity-detection logic: refuses to
-    auto-pick when multiple records are ambiguously close, so a human
-    reviews it instead of a silently-wrong auto-match.
+    Only a SAME name is matched automatically: identical, or identical once
+    legal-form words and punctuation are ignored ("AB & Co. Ltd" = "AB and
+    Co Limited"). A merely similar name is never picked for the user -- on
+    real data "AB & Co Limited" scored 84% against an unrelated "ABC
+    LIMITED", and posting an invoice to the wrong supplier is far worse than
+    creating a duplicate that can be merged. The closest similar record is
+    returned as `suggestion` so the review screen can offer it.
 
-    Returns: {"match": name_or_None, "confidence": 0-100, "multiple_matches": bool}
+    Returns: {"match": name_or_None, "confidence": 0-100, "multiple_matches": bool,
+              "suggestion": name_or_None}
     """
-    if not detected_name:
-        return {"match": None, "confidence": 0, "multiple_matches": False}
+    empty = {"match": None, "confidence": 0, "multiple_matches": False, "suggestion": None}
+    if not detected_name or not detected_name.strip():
+        return empty
 
     needle = detected_name.strip().lower()
-    if not needle:
-        return {"match": None, "confidence": 0, "multiple_matches": False}
-
+    needle_core = normalise_party_name(detected_name)
     records = frappe.get_all(doctype, fields=["name", name_field])
 
-    # 1. Exact match (case-insensitive)
+    # 1. Exact name (case-insensitive), or the record's ID itself
     for r in records:
-        val = r.get(name_field)
-        if val and val.strip().lower() == needle:
-            return {"match": r.name, "confidence": 100, "multiple_matches": False}
+        val = (r.get(name_field) or "").strip().lower()
+        if val == needle or (r.name or "").strip().lower() == needle:
+            return {**empty, "match": r.name, "confidence": 100}
 
-    # 2. Fuzzy similarity
-    scores = []
+    # 2. Same name once legal-form words / punctuation are ignored
+    same = [r.name for r in records if r.get(name_field) and normalise_party_name(r.get(name_field)) == needle_core]
+    if len(same) == 1:
+        return {**empty, "match": same[0], "confidence": 95}
+    if len(same) > 1:
+        return {**empty, "confidence": 95, "multiple_matches": True, "suggestion": same[0]}
+
+    # 3. Similar names: offered as a suggestion only, never auto-matched
+    best_score, best = 0.0, None
     for r in records:
         val = r.get(name_field)
         if not val:
             continue
-        score = difflib.SequenceMatcher(None, needle, val.strip().lower()).ratio()
-        scores.append((score, r.name))
-
-    if not scores:
-        return {"match": None, "confidence": 0, "multiple_matches": False}
-
-    scores.sort(reverse=True, key=lambda x: x[0])
-    best_score, best_match = scores[0]
+        score = difflib.SequenceMatcher(None, needle_core, normalise_party_name(val)).ratio()
+        if score > best_score:
+            best_score, best = score, r.name
     confidence = int(best_score * 100)
-
-    # 3. Ambiguity check — don't guess if several records are all plausibly close
-    close_matches = [s for s in scores if s[0] > 0.75]
-    if len(close_matches) > 1:
-        return {"match": None, "confidence": confidence, "multiple_matches": True}
-
-    # 4. Threshold — only auto-match with reasonable confidence
-    if confidence >= 80:
-        return {"match": best_match, "confidence": confidence, "multiple_matches": False}
-
-    return {"match": None, "confidence": confidence, "multiple_matches": False}
+    return {**empty, "confidence": confidence, "suggestion": best if best_score >= 0.8 else None}
 
 
 def intelligent_supplier_match(detected_name):
@@ -147,4 +162,5 @@ def intelligent_supplier_match(detected_name):
         "supplier": result["match"],
         "confidence": result["confidence"],
         "multiple_matches": result["multiple_matches"],
+        "suggestion": result["suggestion"],
     }

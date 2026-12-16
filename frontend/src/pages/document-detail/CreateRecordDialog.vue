@@ -53,6 +53,10 @@
             <div class="di-risk-detail">Matched by similarity ({{ supplierMatchConfidence }}% confidence) — verify this is correct.</div>
           </div>
 
+          <div v-if="header.suggestion && !header.matched_supplier" class="di-risk-banner risk-high">
+            <div class="di-risk-detail">⚠ A similar supplier already exists: <strong>{{ header.suggestion }}</strong>. If it's the same company, enter that name in the Supplier field; otherwise a new supplier will be created.</div>
+          </div>
+
           <div v-for="(w, wi) in piWarnings" :key="'w' + wi" class="di-risk-banner risk-high">
             <div class="di-risk-detail">{{ w }}</div>
           </div>
@@ -82,6 +86,10 @@
             <div v-if="txnValidation.risk_level === 'HIGH'" class="di-risk-detail">
               Double-check the line items below before creating this {{ target }}.
             </div>
+          </div>
+
+          <div v-if="header.suggestion && !header.matched_party" class="di-risk-banner risk-high">
+            <div class="di-risk-detail">⚠ A similar {{ (header.party_type || 'party').toLowerCase() }} already exists: <strong>{{ header.suggestion }}</strong>. If it's the same company, enter that name in the {{ header.party_type }} field; otherwise a new one will be created.</div>
           </div>
 
           <div v-for="(w, wi) in piWarnings" :key="'tw' + wi" class="di-risk-banner risk-high">
@@ -438,6 +446,7 @@ async function extract() {
       header.value = {
         supplier_name: res.supplier_name,
         matched_supplier: res.matched_supplier,
+        suggestion: res.supplier_suggestion || null,
         bill_no: res.extracted?.bill_no,
         bill_date: res.extracted?.bill_date,
         posting_date: res.extracted?.posting_date,
@@ -485,6 +494,7 @@ async function extract() {
         party_type: res.party_type,
         party_name: res.party_name,
         matched_party: res.matched_party,
+        suggestion: res.party_suggestion || null,
         transaction_date: res.extracted?.transaction_date,
         valid_till: res.extracted?.valid_till,
         currency: res.currency || res.extracted?.currency || '',

@@ -341,6 +341,7 @@ Return only the JSON, no explanation."""
         "supplier_name": supplier_name,
         "supplier_match_confidence": supplier_match["confidence"],
         "supplier_multiple_matches": supplier_match["multiple_matches"],
+        "supplier_suggestion": supplier_match.get("suggestion"),
         "supplier_will_be_created": not matched_supplier and not supplier_match["multiple_matches"] and bool(supplier_name),
         "items": items,
         "tax": tax,
@@ -1165,12 +1166,14 @@ def extract_transaction(doc_name, txn_type):
     matched_party = None
     party_match_confidence = 0
     party_multiple_matches = False
+    party_suggestion = None
     party_name = (extracted.get("party_name") or "").strip()
     if cfg["match_dt"] and party_name:
         match_result = intelligent_entity_match(cfg["match_dt"], cfg["match_field"], party_name)
         matched_party = match_result["match"]
         party_match_confidence = match_result["confidence"]
         party_multiple_matches = match_result["multiple_matches"]
+        party_suggestion = match_result.get("suggestion")
 
     # Resolve each line to a preview (matched item_code or "will create")
     item_preview = []
@@ -1225,6 +1228,7 @@ def extract_transaction(doc_name, txn_type):
         "party_match_confidence": party_match_confidence,
         "party_multiple_matches": party_multiple_matches,
         "party_name": party_name,
+        "party_suggestion": party_suggestion,
         "party_will_be_created": bool(cfg["match_dt"] and party_name and not matched_party and not party_multiple_matches),
         "items": item_preview,
         "tax": tax,
