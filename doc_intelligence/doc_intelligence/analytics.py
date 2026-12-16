@@ -364,6 +364,10 @@ def _outstanding(metric, company, as_of, breakdown):
             ["account_type", "=", account_type],
             ["delinked", "=", 0],
             ["posting_date", "<=", str(as_of)],
+            # Entries posted to a receivable/payable account without a party
+            # aren't owed by or to anyone in particular; the Accounts
+            # Receivable / Payable reports leave them out, so the totals must too.
+            ["party", "is", "set"],
         ],
         fields=[
             "party_type", "party", "against_voucher_type", "against_voucher_no",
