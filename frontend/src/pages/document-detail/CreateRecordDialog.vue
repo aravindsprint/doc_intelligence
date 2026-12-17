@@ -1,6 +1,6 @@
 <template>
   <div class="di-modal-backdrop" @click.self="close">
-    <div class="di-modal di-card di-modal-wide">
+    <div ref="modalEl" class="di-modal di-card di-modal-wide">
       <h2>Create ERPNext Record</h2>
       <div v-if="error" class="di-error">{{ error }}</div>
 
@@ -197,7 +197,7 @@
         <template v-else-if="mode === 'pi' || mode === 'txn'">
           <div class="di-form-grid">
             <div v-if="mode === 'pi'">
-              <label class="di-label">Supplier {{ header.matched_supplier ? '(matched)' : '(new — will be created)' }}</label>
+              <label class="di-label">Supplier {{ partyState(header.matched_supplier, header.supplier_name) }}</label>
               <LinkField
                 v-model="header.supplier_name"
                 doctype="Supplier"
@@ -207,7 +207,7 @@
               />
             </div>
             <div v-else-if="header.party_type">
-              <label class="di-label">{{ header.party_type }} {{ header.matched_party ? '(matched)' : '(new — will be created)' }}</label>
+              <label class="di-label">{{ header.party_type }} {{ partyState(header.matched_party, header.party_name) }}</label>
               <LinkField
                 v-model="header.party_name"
                 :doctype="header.party_type"
@@ -324,7 +324,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
 import * as api from '@/api/frappe'
 import { getList } from '@/api/frappe'
 import LinkField from '@/components/LinkField.vue'
@@ -422,6 +422,18 @@ const partyMatchConfidence = ref(null)
 const partyMultipleMatches = ref(false)
 
 function close() { emit('close') }
+
+function partyState(matched, name) {
+  if (matched) return '(matched)'
+  return (name || '').trim() ? '(new — will be created)' : '(enter the name)'
+}
+
+// The dialog scrolls, and errors and warnings sit at its top while the
+// Create button is at the bottom: bring them into view.
+const modalEl = ref(null)
+function scrollToTop() { nextTick(() => { if (modalEl.value) modalEl.value.scrollTop = 0 }) }
+watch(error, (msg) => { if (msg) scrollToTop() })
+watch(step, scrollToTop)
 
 function prettyLabel(key) {
   return key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
@@ -599,7 +611,6 @@ async function createRecord() {
   position: fixed; inset: 0; background: rgba(15,23,42,.5);
   display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; overflow-y: auto;
 }
-.di-modal-wide { width: 100%; max-width: 640px; }
 .di-modal h2 { margin: 0 0 14px; font-size: 17px; color: var(--di-navy); }
 .di-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 .di-notice {
@@ -631,7 +642,9 @@ async function createRecord() {
 .di-bulk-fill-ctrl { display: flex; gap: 6px; align-items: flex-start; }
 .di-bulk-fill-ctrl > :first-child { flex: 1; }
 .di-fail-list { margin: 6px 0 0; padding-left: 18px; font-weight: 400; }
-.di-modal-wide { max-width: 760px; }
+/* Scroll inside the dialog: a centred flex child taller than the backdrop
+   has its top cut off with no way to scroll up to it. */
+.di-modal-wide { width: 100%; max-width: 760px; max-height: 100%; overflow-y: auto; }
 .di-success { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px 0; text-align: center; }
 .di-success-icon {
   width: 40px; height: 40px; border-radius: 50%; background: #dcfce7; color: #166534;

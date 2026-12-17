@@ -39,18 +39,20 @@
       </div>
     </div>
 
-    <div class="di-card" v-if="doc.extracted_table_parsed && doc.extracted_table_parsed.length">
-      <h3>Extracted Table</h3>
-      <table class="di-item-table">
-        <thead>
-          <tr><th v-for="col in tableCols" :key="col">{{ col }}</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="(row, i) in doc.extracted_table_parsed" :key="i">
-            <td v-for="col in tableCols" :key="col">{{ row[col] }}</td>
-          </tr>
-        </tbody>
-      </table>
+    <div class="di-card" v-if="extractedTables.length">
+      <h3>Extracted Table{{ extractedTables.length > 1 ? 's' : '' }}</h3>
+      <div v-for="(t, ti) in extractedTables" :key="ti" class="di-table-wrap">
+        <table class="di-item-table">
+          <thead v-if="t.headers.length">
+            <tr><th v-for="(h, hi) in t.headers" :key="hi">{{ h }}</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, ri) in t.rows" :key="ri">
+              <td v-for="(cell, ci) in row" :key="ci">{{ cell }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <div class="di-card" v-if="doc.status === 'Ready'">
@@ -118,6 +120,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import * as api from '@/api/frappe'
 import CreateRecordDialog from './CreateRecordDialog.vue'
+import { normaliseTables } from './tables'
 
 const props = defineProps({ name: { type: String, required: true } })
 const router = useRouter()
@@ -162,10 +165,7 @@ const compareTargetTitle = computed(() =>
   otherReadyDocs.value.find(d => d.name === compareTarget.value)?.title || 'Other document'
 )
 
-const tableCols = computed(() => {
-  const rows = doc.value?.extracted_table_parsed
-  return rows && rows.length ? Object.keys(rows[0]) : []
-})
+const extractedTables = computed(() => normaliseTables(doc.value?.extracted_table_parsed))
 
 async function load() {
   loading.value = true
@@ -232,6 +232,8 @@ h3 { font-size: 14px; margin: 0 0 8px; color: var(--di-navy); }
 .di-pre { white-space: pre-wrap; font-size: 13px; line-height: 1.5; margin: 0; }
 .di-item-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .di-item-table th, .di-item-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--di-border); }
+.di-table-wrap { overflow-x: auto; }
+.di-table-wrap + .di-table-wrap { margin-top: 14px; }
 .di-qa { background: #f9fafb; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
 .di-qa-q { font-weight: 600; margin-bottom: 4px; }
 .di-ask-row { display: flex; gap: 8px; }

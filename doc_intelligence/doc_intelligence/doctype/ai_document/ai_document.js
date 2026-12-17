@@ -356,6 +356,8 @@ function open_txn_dialog(frm, txn_type) {
                 ? `<span style="color:green">&#10003; Matched ${data.party_type}: ${esc(data.matched_party)}${data.party_match_confidence < 100 ? ` (${data.party_match_confidence}% confidence)` : ""}</span>`
                 : data.party_multiple_matches
                     ? `<span style="color:#b91c1c">&#9888; Several similar ${data.party_type}s exist — pick the right one below.</span>`
+                    : !data.party_name
+                    ? `<span style="color:#b91c1c">Enter the ${data.party_type.toLowerCase()} below.</span>`
                     : `<span style="color:#b45309">New ${data.party_type.toLowerCase()} <b>${esc(data.party_name || "")}</b> will be created.</span>`
                       + (data.party_suggestion ? `<br><span style="color:#b91c1c">&#9888; A similar ${data.party_type.toLowerCase()} already exists: <b>${esc(data.party_suggestion)}</b>. If it's the same company, pick it in the field below.</span>` : ""));
 
@@ -717,6 +719,8 @@ function di_show_purchase_invoice_dialog(frm, data) {
         ? `<span style="color:green">&#10003; Matched existing supplier: ${esc(data.matched_supplier)}${data.supplier_match_confidence < 100 ? ` (${data.supplier_match_confidence}% confidence)` : ""}</span>`
         : data.supplier_multiple_matches
             ? `<span style="color:#b91c1c">&#9888; Several similar suppliers exist — pick the right one below.</span>`
+            : !data.supplier_name
+            ? `<span style="color:#b91c1c">Enter the supplier below.</span>`
             : `<span style="color:#b45309">New supplier <b>${esc(data.supplier_name || "")}</b> will be created.</span>`
               + (data.supplier_suggestion ? `<br><span style="color:#b91c1c">&#9888; A similar supplier already exists: <b>${esc(data.supplier_suggestion)}</b>. If it's the same company, pick it in the Supplier field below.</span>` : "");
 

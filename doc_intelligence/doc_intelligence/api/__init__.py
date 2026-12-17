@@ -233,6 +233,7 @@ def create_purchase_invoice(doc_name):
     company = _pi_default_company()
 
     prompt = f"""You are an ERPNext expert. Extract Purchase Invoice fields from this supplier invoice text.
+{_own_company_prompt_note("supplier")}
 
 Return ONLY a valid JSON object with these exact keys (use null for fields not found):
 {{
@@ -279,6 +280,8 @@ Return only the JSON, no explanation."""
 
     supplier_name = (extracted.get("supplier_name") or "").strip()
     supplier_match = intelligent_supplier_match(supplier_name)
+    supplier_name, supplier_match, own_company_warning = _check_own_company(
+        supplier_name, supplier_match, "supplier", "supplier")
     matched_supplier = supplier_match["supplier"]
 
     items = []
@@ -328,7 +331,7 @@ Return only the JSON, no explanation."""
         )
 
     series_options, default_series = _pi_naming_series_options()
-    warnings = []
+    warnings = [own_company_warning] if own_company_warning else []
     if tax_amount and not tax_account:
         warnings.append(
             f"No tax account found for {company}, so the {tax['description']} line can't be added. "
@@ -358,24 +361,31 @@ Return only the JSON, no explanation."""
 
 
 @frappe.whitelist()
-def create_purchase_invoice_doc(supplier, bill_no, bill_date, posting_date, due_date,
-                                 company, currency, items, remarks, naming_series=None,
+def create_purchase_invoice_doc(supplier=None, bill_no=None, bill_date=None, posting_date=None,
+                                 due_date=None, company=None, currency=None, items=None,
+                                 remarks=None, naming_series=None,
                                  confirm_duplicate=0, tax_amount=0, tax_rate=0, tax_description=None,
                                  tax_account=None):
     """Create a DRAFT Purchase Invoice. Anything the scan names that doesn't
     exist yet is created: the supplier (if `supplier` isn't an existing
     Supplier) and each item (as a non-stock Item). Tax from the scan is added
     as a Purchase Taxes and Charges row so the draft's total matches the
-    supplier's invoice."""
+    supplier's invoice.
+
+    Every argument is optional at the signature level because the SPA omits
+    empty values: an invoice that prints no due date (or remarks, or number)
+    must still reach the defaults and checks below."""
     if isinstance(items, str):
         items = json.loads(items)
+    if not items:
+        frappe.throw("The invoice has no line items. Add at least one line.")
     company = company or _pi_default_company()
     created = {"supplier": None, "items": []}
 
     supplier = (supplier or "").strip()
     if not supplier:
         frappe.throw("The supplier name is missing from the scan. Enter or pick a supplier.")
-    supplier_doc_name, supplier_created = _resolve_or_create_supplier(supplier)
+    supplier_doc_name, supplier_created = _resolve_or_create_supplier(supplier, company)
     if supplier_created:
         created["supplier"] = supplier_doc_name
 
@@ -537,7 +547,53 @@ def _pi_tax_rows(company, net_total, tax_amount, tax_rate, description, account=
     return [row], None
 
 
-def _resolve_or_create_supplier(name):
+def _own_companies():
+    return frappe.get_all("Company", pluck="name")
+
+
+def _own_company_prompt_note(party_label):
+    """Tells the LLM which names on the document are ours, so it doesn't
+    return the buyer as the supplier (or us as our own customer)."""
+    names = _own_companies()[:20]
+    if not names:
+        return ""
+    return (f"\nThe user's own companies are: {'; '.join(names)}. When one of them is a party to this "
+            f"document, the {party_label} is the OTHER party, even if the user's company name is printed "
+            "more prominently (page header, footer or title).\n")
+
+
+def _check_own_company(name, match, match_key, party_label):
+    """Catch the LLM naming one of our own companies as the supplier/customer.
+
+    With no existing record of that name, the name is cleared so the reviewer
+    has to enter the real party. An existing record (an internal supplier or
+    customer for inter-company trade) is kept, with a warning.
+    Returns (name, match, warning_or_None)."""
+    from doc_intelligence.doc_intelligence.validation import find_own_company
+
+    own = find_own_company(name, _own_companies())
+    if not own:
+        return name, match, None
+    if match[match_key]:
+        return name, match, (f"The AI read the {party_label} as '{name}', which is also one of your own companies. "
+                             f"Check that this really is the {party_label}.")
+    cleared = {**match, "confidence": 0, "multiple_matches": False, "suggestion": None}
+    return "", cleared, (f"The AI read the {party_label} as '{name}', which is your own company, so it was not used. "
+                         f"Enter the {party_label} shown on the document.")
+
+
+def _block_own_company(doctype, name, company):
+    """Never create a Supplier/Customer for the company the document is
+    being booked in."""
+    from doc_intelligence.doc_intelligence.validation import find_own_company
+
+    if company and find_own_company(name, [company]):
+        frappe.throw(f"'{name}' is the company this document is for, not its {doctype.lower()}. "
+                     f"Enter the {doctype.lower()} shown on the document. If it really is a {doctype.lower()}, "
+                     f"create the {doctype} record first and pick it.")
+
+
+def _resolve_or_create_supplier(name, company=None):
     """(supplier docname, created?) — an existing Supplier by ID or by a
     confident name match, else a new Supplier named as on the invoice."""
     if frappe.db.exists("Supplier", name):
@@ -549,6 +605,7 @@ def _resolve_or_create_supplier(name):
         return match["supplier"], False
     if match["multiple_matches"]:
         frappe.throw(f"Several existing suppliers look like '{name}'. Pick the right one in the Supplier field.")
+    _block_own_company("Supplier", name, company)
     if not frappe.has_permission("Supplier", "create"):
         frappe.throw(f"Supplier '{name}' doesn't exist yet and you don't have permission to create suppliers.")
     supplier = frappe.get_doc({
@@ -561,10 +618,10 @@ def _resolve_or_create_supplier(name):
     return supplier.name, True
 
 
-def _resolve_or_create_party(doctype, name):
+def _resolve_or_create_party(doctype, name, company=None):
     """(docname, created?) for a Supplier or Customer named on a document."""
     if doctype == "Supplier":
-        return _resolve_or_create_supplier(name)
+        return _resolve_or_create_supplier(name, company)
     if frappe.db.exists(doctype, name):
         return name, False
     from doc_intelligence.doc_intelligence.validation import intelligent_entity_match
@@ -574,6 +631,7 @@ def _resolve_or_create_party(doctype, name):
         return match["match"], False
     if match["multiple_matches"]:
         frappe.throw(f"Several existing customers look like '{name}'. Pick the right one.")
+    _block_own_company("Customer", name, company)
     if not frappe.has_permission(doctype, "create"):
         frappe.throw(f"Customer '{name}' doesn't exist yet and you don't have permission to create customers.")
     customer = frappe.get_doc({
@@ -1092,6 +1150,8 @@ _TXN_CONFIG = {
 
 
 def _txn_prompt(txn_type, raw_text):
+    party_type = _TXN_CONFIG[txn_type]["party_type"]
+    own_note = _own_company_prompt_note(party_type.lower()) if party_type else ""
     party_line = ""
     if txn_type in ("Quotation", "Sales Order"):
         party_line = '"party_name": "customer / buyer name",'
@@ -1099,6 +1159,7 @@ def _txn_prompt(txn_type, raw_text):
         party_line = '"party_name": "supplier / vendor name",'
 
     return f"""You are an ERPNext expert. From the document text below, extract the fields needed to create a {txn_type}.
+{own_note}
 
 Return ONLY a valid JSON object with these exact keys (use null when a value is absent):
 {{
@@ -1167,9 +1228,12 @@ def extract_transaction(doc_name, txn_type):
     party_match_confidence = 0
     party_multiple_matches = False
     party_suggestion = None
+    own_company_warning = None
     party_name = (extracted.get("party_name") or "").strip()
     if cfg["match_dt"] and party_name:
         match_result = intelligent_entity_match(cfg["match_dt"], cfg["match_field"], party_name)
+        party_name, match_result, own_company_warning = _check_own_company(
+            party_name, match_result, "match", cfg["match_dt"].lower())
         matched_party = match_result["match"]
         party_match_confidence = match_result["confidence"]
         party_multiple_matches = match_result["multiple_matches"]
@@ -1202,7 +1266,7 @@ def extract_transaction(doc_name, txn_type):
     # with the total printed on the document.
     validation = validate_financials(item_preview, tax_amount=tax_amount if txn_type != "Material Request" else 0,
                                      grand_total=extracted.get("grand_total") or 0)
-    warnings = []
+    warnings = [own_company_warning] if own_company_warning else []
     if (tax_amount or tax_rate) and txn_type != "Material Request" and not tax["account"]:
         warnings.append(f"No tax account found for {company}, so the {tax['description']} line can't be added.")
 
@@ -1262,7 +1326,7 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
         party = (header.get("party") or "").strip()
         if not party:
             frappe.throw(f"The {cfg['match_dt'].lower()} name is missing from the scan. Enter or pick one.")
-        header["party"], was_created = _resolve_or_create_party(cfg["match_dt"], party)
+        header["party"], was_created = _resolve_or_create_party(cfg["match_dt"], party, company)
         if was_created:
             created["party"] = header["party"]
 

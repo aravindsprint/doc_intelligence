@@ -329,6 +329,8 @@ def analyse_document(raw_text, document_type, tenant_name=None, max_tokens=2000)
 - "entities": string, bullet list of key names/orgs/dates/amounts/clauses found
 - "tables": array of objects, each with "headers" (array of strings) and "rows" (array of arrays). Empty array if no tables found.
 
+State only what the text shows. A signature line, a blank underscore line or a label such as "Authorised Signature / Date" is an empty space to sign, not a signature: never say the document is signed, approved or authorised unless the text gives a signatory's name or says it was signed.
+
 Document text:
 ---
 {raw_text[:12000]}

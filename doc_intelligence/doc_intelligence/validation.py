@@ -98,6 +98,16 @@ def normalise_party_name(name):
     return " ".join(words) if words else " ".join(text.split())
 
 
+def find_own_company(name, companies):
+    """The entry of `companies` that `name` refers to (ignoring legal-form
+    words and punctuation), else None. Used to catch the buyer on a supplier
+    invoice being read as the supplier."""
+    core = normalise_party_name(name)
+    if not core:
+        return None
+    return next((c for c in companies if normalise_party_name(c) == core), None)
+
+
 def intelligent_entity_match(doctype, name_field, detected_name):
     """
     Match a name read off a document to an existing record (Supplier,
