@@ -222,7 +222,8 @@ watch(() => props.name, () => { load(); loadOtherDocs() })
 <style scoped>
 .di-back { color: var(--di-blue); text-decoration: none; font-size: 13px; display: inline-block; margin-bottom: 12px; }
 .di-detail-head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 14px; gap: 12px; flex-wrap: wrap; }
-.di-detail-head h1 { font-size: 20px; margin: 0 0 6px; color: var(--di-navy); }
+.di-detail-head > div { min-width: 0; }
+.di-detail-head h1 { overflow-wrap: anywhere; font-size: 20px; margin: 0 0 6px; color: var(--di-navy); }
 .di-detail-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .di-detail-meta { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--di-muted); }
 .di-notready { margin-bottom: 16px; color: var(--di-muted); font-size: 14px; }

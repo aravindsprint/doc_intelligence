@@ -79,6 +79,19 @@ def validate_financials(items, tax_amount=0, grand_total=0, tolerance_percent=0.
     }
 
 
+# A box or replacement character directly before an amount (2,400,000.00 or
+# 450.00). Ordinary square bullets ("■ 2 bolts") don't match.
+_BROKEN_CURRENCY = re.compile(
+    r"[\u25A0\u25A1\u25AF\uFFFD][ \t]?(?=\d{1,3}(?:,\d{2,3})+(?!\d)|\d+\.\d{2}(?!\d))")
+
+
+def strip_broken_currency_signs(text):
+    """Drop currency signs that a PDF's font couldn't draw and that come out
+    as boxes, e.g. the naira sign in "■2,400,000.00". The box says nothing
+    about the currency, and the LLM can merge it with the first digit."""
+    return _BROKEN_CURRENCY.sub("", text or "")
+
+
 # Words that say what kind of organisation a party is, not which one. They
 # make unrelated names look alike ("AB & Co Limited" vs "ABC LIMITED") and
 # make the same company look different ("Ltd" vs "Limited").
