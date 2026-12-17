@@ -73,7 +73,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y wkhtmltopdf redis-server mariadb-client
+          sudo apt-get install -y redis-server mariadb-client
 
       - name: Install bench
         run: pip install frappe-bench
@@ -124,10 +124,10 @@ jobs:
       - name: Checkout doc_intelligence
         uses: actions/checkout@v4
 
-      - name: Setup Node 18
+      - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: "18"
+          node-version: "22"
           cache: "yarn"
           cache-dependency-path: frontend/yarn.lock
 
