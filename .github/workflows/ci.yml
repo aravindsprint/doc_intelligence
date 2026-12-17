@@ -73,13 +73,16 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y wkhtmltopdf redis-server mariadb-client
+          sudo apt-get install -y redis-server mariadb-client
 
       - name: Install bench
         run: pip install frappe-bench
 
       - name: Configure MariaDB client
         run: |
+          # The throwaway database container on localhost has no TLS, which
+          # newer MariaDB clients require by default.
+          printf '[client-mariadb]\nskip-ssl\n' >> ~/.my.cnf
           mysql --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
           mysql --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
 
@@ -100,7 +103,11 @@ jobs:
         run: |
           ln -s "$GITHUB_WORKSPACE/doc_intelligence" frappe-bench/apps/doc_intelligence
           cd frappe-bench
-          pip install --no-cache-dir -q -U -e apps/doc_intelligence
+          # Into the bench's own environment, which is what runs the tests
+          uv pip install --python env/bin/python -e apps/doc_intelligence
+          grep -qx frappe sites/apps.txt || echo frappe >> sites/apps.txt
+          printf '\ndoc_intelligence\n' >> sites/apps.txt
+          sed -i '/^$/d' sites/apps.txt
 
       - name: New site
         working-directory: frappe-bench
@@ -116,7 +123,9 @@ jobs:
 
       - name: Run tests
         working-directory: frappe-bench
-        run: bench --site test_site run-tests --app doc_intelligence
+        run: |
+          bench --site test_site set-config allow_tests true
+          bench --site test_site run-tests --app doc_intelligence
 
   frontend-build:
     runs-on: ubuntu-latest
@@ -124,10 +133,10 @@ jobs:
       - name: Checkout doc_intelligence
         uses: actions/checkout@v4
 
-      - name: Setup Node 18
+      - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: "18"
+          node-version: "22"
           cache: "yarn"
           cache-dependency-path: frontend/yarn.lock
 
