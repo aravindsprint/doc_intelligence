@@ -66,10 +66,13 @@ export default defineConfig(({ command }) => ({
     rollupOptions: {
       input: path.resolve(__dirname, 'index.html'),
       output: {
-        entryFileNames: 'index.js',
+        // Hashed, because /assets is served with a long browser cache: under a
+        // fixed name, users keep running the old app after a deploy.
+        // www/doc_intelligence.py finds the current names in the built index.html.
+        entryFileNames: 'index-[hash].js',
         chunkFileNames: 'chunks/[name]-[hash].js',
         assetFileNames: (info) => {
-          if (info.name?.endsWith('.css')) return 'index.css'
+          if (info.name?.endsWith('.css')) return '[name]-[hash].css'
           return 'assets/[name]-[hash][extname]'
         }
       }
