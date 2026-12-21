@@ -34,12 +34,16 @@ from doc_intelligence.doc_intelligence.query_parsing import (
     BALANCE_METRICS,
     LEAD_METRICS,
     METRICS,
+    STOCK_METRICS,
     DateRange,
     describe_range,
     detect_metric,
     find_lead_user,
     mentions_a_date,
+    asks_quantity_on_hand,
     parse_date_range,
+    stock_direction,
+    stock_threshold,
     strip_person,
     wants_breakdown,
 )
@@ -56,6 +60,9 @@ METRIC_TITLES = {
     "revenue": "Total revenue",
     "expenses": "Total expenses",
     "profit": "Net profit",
+    "stock_balance": "Stock value",
+    "low_stock": "Low / out-of-stock items",
+    "stock_movement": "Stock movement",
 }
 
 AGEING_BUCKETS = [
@@ -679,7 +686,8 @@ def _pnl(metric, company, rng, breakdown):
 # ---------------------------------------------------------------------------
 
 def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=False, question="",
-               user=None, user_scope="created", any_conversion=False):
+               user=None, user_scope="created", any_conversion=False, item=None, warehouse=None,
+               item_group=None, threshold=None, direction=None, resolve_names=False):
     """Compute one metric. from_date/to_date are dates/ISO strings or None.
     For receivable/payable only to_date matters (the 'as of' date, default
     today). Revenue/expenses/profit default to the current fiscal year to date."""
@@ -712,7 +720,26 @@ def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=Fal
     company = resolve_company(question, explicit=company)
     today = getdate(nowdate())
 
-    if metric in BALANCE_METRICS:
+    if metric in STOCK_METRICS:
+        from doc_intelligence.doc_intelligence import stock_analytics as sa
+
+        if resolve_names:   # names proposed by the AI planner, not matched from the question
+            item = sa.resolve_stock_filter("item", item, company)
+            warehouse = sa.resolve_stock_filter("warehouse", warehouse, company)
+            item_group = sa.resolve_stock_filter("item_group", item_group, company)
+        if metric == "stock_balance":
+            result = sa.stock_balance(company, end, item, warehouse, item_group)
+        elif metric == "low_stock":
+            result = sa.low_stock(company, item, warehouse, item_group, threshold)
+        else:
+            if not end and not start:   # no period named → this month so far
+                start, end = today.replace(day=1), today
+            elif not start:
+                start = end.replace(day=1)
+            elif not end:
+                end = today
+            result = sa.stock_movement(company, DateRange(start, end), direction, item, warehouse, item_group)
+    elif metric in BALANCE_METRICS:
         result = _outstanding(metric, company, end or today, breakdown)
     else:
         if not end and not start:
@@ -796,6 +823,13 @@ def answer_if_recognised(question, user=None):
     person = find_lead_user(question) if (metric in LEAD_METRICS or (not metric and "lead" in (question or "").lower())) else None
     if not metric and person:
         metric = "leads_created"       # "Victor's leads this year"
+    if not metric and asks_quantity_on_hand(question):
+        # "How much Golden Penny Flour do we have?" — stock only if it names a stock item / warehouse
+        from doc_intelligence.doc_intelligence.stock_analytics import find_stock_filters
+
+        found, _ = find_stock_filters(question, resolve_company(question))
+        if found["item"] or found["warehouse"]:
+            metric = "stock_balance"
     if not metric:
         return None
     # A person named in a lead question is resolved BEFORE anything is
@@ -808,6 +842,13 @@ def answer_if_recognised(question, user=None):
         period_text = strip_person(question, matched)   # "June Okafor" is not June
     company = None if metric in LEAD_METRICS else resolve_company(question)
     today = getdate(nowdate())
+    stock = {}
+    if metric in STOCK_METRICS:
+        from doc_intelligence.doc_intelligence.stock_analytics import find_stock_filters
+
+        found, period_text = find_stock_filters(period_text, company)   # "May Flour" is not May
+        stock = {**found, "threshold": stock_threshold(question) if metric == "low_stock" else None,
+                 "direction": stock_direction(question) if metric == "stock_movement" else None}
     rng = parse_date_range(period_text, today, dayfirst=_date_format_is_dayfirst(),
                            fiscal_year=_fiscal_year_resolver(company) if company else None)
     if rng is None and mentions_a_date(period_text):
@@ -818,11 +859,12 @@ def answer_if_recognised(question, user=None):
                           and not re.search(r"\bcustomers?\b", question or "", re.I))
     result = run_metric(metric, rng.start if rng else None, rng.end if rng else None,
                         company=company, breakdown=breakdown, question=question,
-                        user=user_id, user_scope=user_scope or "created", any_conversion=any_conversion)
+                        user=user_id, user_scope=user_scope or "created", any_conversion=any_conversion,
+                        **stock)
     result["plan"] = {
         "action": "metric", "metric": metric, "from_date": result["from_date"], "to_date": result["to_date"],
         "company": result.get("company"), "breakdown": breakdown, "source": "rules",
-        "user": user_id, "user_scope": user_scope,
+        "user": user_id, "user_scope": user_scope, **stock,
     }
     return result
 
@@ -850,4 +892,13 @@ def validate_metric_plan(plan):
     clean["user_scope"] = "assigned" if plan.get("user_scope") == "assigned" else "created"
     if clean["user"] and metric not in LEAD_METRICS:
         clean["user"] = None
+    for key in ("item", "warehouse", "item_group"):
+        val = plan.get(key)
+        clean[key] = (val.strip() if isinstance(val, str) and val.strip() and len(val) <= 140
+                      and metric in STOCK_METRICS else None)
+    try:
+        clean["threshold"] = float(plan["threshold"]) if metric == "low_stock" and plan.get("threshold") not in (None, "") else None
+    except (TypeError, ValueError):
+        clean["threshold"] = None
+    clean["direction"] = plan.get("direction") if metric == "stock_movement" and plan.get("direction") in ("in", "out") else None
     return clean

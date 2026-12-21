@@ -11,6 +11,8 @@ from doc_intelligence.doc_intelligence.query_parsing import (
     find_lead_user,
     mentions_a_date,
     parse_date_range,
+    stock_direction,
+    stock_threshold,
     strip_person,
     wants_breakdown,
 )
@@ -53,7 +55,7 @@ class TestDetectMetric(unittest.TestCase):
         self.assertEqual(detect_metric("sundry debtors"), "receivable")
 
     def test_leaves_ordinary_questions_to_the_planner(self):
-        for q in ("Show unpaid invoices", "show leads from ABC corp", "Show low-stock items",
+        for q in ("Show unpaid invoices", "show leads from ABC corp",
                   "leads converted to deals in June", "show expense claims", "show income tax accounts"):
             with self.subTest(q=q):
                 self.assertIsNone(detect_metric(q))
@@ -151,3 +153,34 @@ class TestLeadUser(unittest.TestCase):
                   "leads created by 10th March",
                   "leads created by source this year"):
             self.assertIsNone(find_lead_user(q), q)
+
+
+class TestStockQuestions(unittest.TestCase):
+    def test_detect(self):
+        cases = {
+            "what is our total stock value": "stock_balance",
+            "inventory value as of 31 march": "stock_balance",
+            "which items are low in stock": "low_stock",
+            "Show low-stock items": "low_stock",
+            "how many items are out of stock": "low_stock",
+            "what items need to be reordered": "low_stock",
+            "items with less than 12 in stock": "low_stock",
+            "stock received last month": "stock_movement",
+            "raw materials consumed last week": "stock_movement",
+            "stock movement in main store": "stock_movement",
+        }
+        for q, metric in cases.items():
+            self.assertEqual(detect_metric(q), metric, q)
+
+    def test_not_stock(self):
+        for q in ("list stock entries this month", "total expenses this month", "revenue this year",
+                  "how much cash do we have"):
+            self.assertNotIn(detect_metric(q), ("stock_balance", "low_stock", "stock_movement"), q)
+        self.assertEqual(detect_metric("leads created below 10th march"), "leads_created")
+
+    def test_threshold_and_direction(self):
+        self.assertEqual(stock_threshold("items with less than 12 in stock"), 12.0)
+        self.assertIsNone(stock_threshold("which items are low in stock"))
+        self.assertEqual(stock_direction("stock received last month"), "in")
+        self.assertEqual(stock_direction("stock issued this month"), "out")
+        self.assertIsNone(stock_direction("stock movement this month"))

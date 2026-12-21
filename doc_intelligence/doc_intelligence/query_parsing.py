@@ -283,7 +283,8 @@ def mentions_a_date(question):
 LEAD_METRICS = ("leads_created", "leads_to_opportunity", "leads_to_quotation", "leads_to_customer")
 BALANCE_METRICS = ("receivable", "payable")
 PNL_METRICS = ("revenue", "expenses", "profit")
-METRICS = LEAD_METRICS + BALANCE_METRICS + PNL_METRICS
+STOCK_METRICS = ("stock_balance", "low_stock", "stock_movement")
+METRICS = LEAD_METRICS + BALANCE_METRICS + PNL_METRICS + STOCK_METRICS
 
 _BREAKDOWN = re.compile(
     r"\b(break\s*-?\s*downs?|break\s*-?\s*ups?|split|splits|details?|detailed|itemi[sz]ed?|"
@@ -319,6 +320,10 @@ def detect_metric(question):
         ):
             return "leads_created"
         return None
+
+    stock = detect_stock_metric(q)
+    if stock:
+        return stock
 
     if re.search(r"\b(receivables?|debtors?|sundry\s+debtors|owed\s+to\s+us|customer\s+outstanding|"
                  r"outstanding\s+from\s+customers)\b", q):
@@ -411,3 +416,64 @@ def strip_person(question, person_text):
     if not person_text:
         return question
     return re.sub(re.escape(person_text), " ", question or "", flags=re.I)
+
+
+# ---------------------------------------------------------------------------
+# Stock questions: "stock balance", "how much X do we have", "low stock",
+# "stock received last month", "items issued from Stores this week"
+# ---------------------------------------------------------------------------
+
+_STOCKY = r"(stock|inventory|inventories|on\s+hand|in\s+hand|in\s+store|qty|quantity|quantities)"
+_LOW = re.compile(
+    r"\b(low|lowest|short|shortage|running\s+out|run\s+out|out\s+of\s+stock|out-of-stock|no\s+stock|"
+    r"zero\s+stock|negative\s+stock|below\s+re-?order|re-?order(?:ed|ing)?(?:\s+levels?)?|need\s+to\s+(?:re-?order|buy|restock)|"
+    r"restock)\b|\b(less|fewer)\s+than\s+\d|\b(under|below)\s+\d+(?!\d|st|nd|rd|th|\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))")
+_MOVE_IN = re.compile(r"\b(received|receipts?|inwards?|came\s+in|incoming|added\s+to\s+stock|stocked\s+in|"
+                      r"purchased\s+(?:in)?to\s+stock|stock\s+in)\b")
+_MOVE_OUT = re.compile(r"\b(issued|issues?|outwards?|went\s+out|outgoing|consumed|consumption|used\s+up|"
+                       r"dispatched|delivered\s+from\s+stock|stock\s+out|taken\s+out)\b")
+_MOVE_ANY = re.compile(r"\b(movements?|moved|in\s+and\s+out|ins?\s+and\s+outs?|flow)\b")
+_NOT_STOCK = re.compile(r"\b(stock\s+entr(y|ies)|stock\s+reconciliation|stock\s+ledger\s+entr|"
+                        r"stock\s+(?:market|price|shares?)|lead\s+times?)\b")
+
+
+def detect_stock_metric(q):
+    """stock_balance / low_stock / stock_movement, or None. q is lower-cased."""
+    if _NOT_STOCK.search(q):
+        return None
+    stocky = re.search(r"\b" + _STOCKY + r"\b", q)
+    itemy = re.search(r"\b(items?|products?|materials?|goods|sku)\b", q)
+    if _LOW.search(q) and (stocky or itemy):
+        return "low_stock"
+    if (stocky or itemy) and (_MOVE_IN.search(q) or _MOVE_OUT.search(q) or _MOVE_ANY.search(q)):
+        return "stock_movement"
+    if stocky:
+        return "stock_balance"
+    if re.search(r"\bhow\s+(much|many)\b.*\b(do|did)\s+we\s+(have|hold|got)\b", q) and itemy:
+        return "stock_balance"
+    return None
+
+
+def stock_direction(question):
+    q = (question or "").lower()
+    has_in, has_out = bool(_MOVE_IN.search(q)), bool(_MOVE_OUT.search(q))
+    if has_in and not has_out:
+        return "in"
+    if has_out and not has_in:
+        return "out"
+    return None
+
+
+def stock_threshold(question):
+    m = re.search(r"\b(?:less\s+than|fewer\s+than|under|below)\s+(\d+(?:\.\d+)?)\b", (question or "").lower())
+    return float(m.group(1)) if m else None
+
+
+_HAVE = re.compile(r"\bhow\s+(much|many)\b.*\b((do|did)\s+we\s+(have|hold|got)|(is|are)\s+(left|remaining|available)|"
+                   r"left|remaining|available)\b")
+
+
+def asks_quantity_on_hand(question):
+    """'How much Golden Penny Flour do we have' — a stock question only if
+    the text names a stock item or warehouse (checked by the caller)."""
+    return bool(_HAVE.search((question or "").lower()))

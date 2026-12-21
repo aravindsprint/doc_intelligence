@@ -143,7 +143,7 @@ const di_copilot = {
             }
             case "currency": return format_currency(val, currency);
             case "percent": return `${flt(val, 1)}%`;
-            case "int": return format_number(val, null, 0);
+            case "int": return format_number(val, null, Number.isInteger(+val) ? 0 : 3);
             case "date": return esc(frappe.datetime.str_to_user(val));
             case "datetime": return esc(frappe.datetime.str_to_user(val));
             default: return esc(String(val));
@@ -153,7 +153,7 @@ const di_copilot = {
     render_metric(res) {
         const $result = $(this.root).find("#di-cp-result");
         const esc = frappe.utils.escape_html;
-        const big = res.value_type === "currency" ? format_currency(res.value, res.currency) : format_number(res.value, null, 0);
+        const big = res.value_type === "currency" ? format_currency(res.value, res.currency) : format_number(res.value, null, Number.isInteger(+res.value) ? 0 : 3);
         const right = (t) => ["currency", "percent", "int"].includes(t) ? "text-align:right" : "";
         const sections = (res.sections || []).map(sec => {
             const head = sec.columns.map(c => `<th style="${right(c.type)}">${esc(c.label)}</th>`).join("");
