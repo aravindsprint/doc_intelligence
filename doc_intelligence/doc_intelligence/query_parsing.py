@@ -335,3 +335,79 @@ def detect_metric(question):
     ):
         return "expenses"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Per-user lead questions: "how many leads has sales.rep@example.com created this
+# year?", "leads converted by Victor in June", "leads assigned to Ada"
+# ---------------------------------------------------------------------------
+
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_ASSIGNED = re.compile(r"\b(assigned\s+to|owned\s+by|handled\s+by|managed\s+by|lead\s+owner|belongs?\s+to|belonging\s+to)\b", re.I)
+# where a person's name stops: a period word, punctuation, or the end
+_NAME_END = (r"(?=\s+(?:in|on|during|for|this|last|past|previous|since|between|from|till|until|up|as|so|"
+             r"today|yesterday|to|into|and|with|year|month|week|quarter)\b|\s*[?,.;:!]|\s*$)")
+_PERSON_PATTERNS = [
+    # explicit: these words only ever introduce a person
+    (re.compile(r"\b(?:created|added|entered|captured|made|generated|converted|registered|raised|owned|handled|"
+                r"managed)\s+by\s+(.+?)" + _NAME_END, re.I), True),
+    (re.compile(r"\bassigned\s+to\s+(.+?)" + _NAME_END, re.I), True),
+    (re.compile(r"\blead\s+owner\s+(?:is\s+)?(.+?)" + _NAME_END, re.I), True),
+    (re.compile(r"\b(?:has|have|did)\s+(.+?)\s+(?:create|created|add|added|convert|converted|capture|captured|enter|entered)\b", re.I), True),
+    (re.compile(r"\b([A-Za-z][\w.'-]*(?:\s+[A-Za-z][\w.'-]*){0,2})'s\s+leads\b", re.I), True),
+    # weak: "by X" / "for X" could also be "by status", "for June"
+    (re.compile(r"\bby\s+(.+?)" + _NAME_END, re.I), False),
+    (re.compile(r"\bfor\s+(?:user\s+|sales\s*person\s+)?(.+?)" + _NAME_END, re.I), False),
+]
+# words that follow "by"/"for" without naming a person
+_NOT_A_PERSON = re.compile(
+    r"^(?:status|source|month|week|day|date|year|quarter|customer|customers|supplier|suppliers|party|parties|"
+    r"account|accounts|territory|territories|company|companies|type|stage|campaign|industry|user|users|"
+    r"owner|owners|each|every|all|me|lead|leads|the|a|an|it|them)\b",
+    re.I,
+)
+
+
+def find_lead_user(question):
+    """Who a lead question is about, if anyone.
+
+    Returns None, or {"candidates": [...], "explicit": bool, "scope": "created" | "assigned"}:
+      candidates -- strings to match against users (emails first, then names)
+      explicit   -- the wording can only mean a person ("created by X", an
+                    email, "X's leads"), so an unknown name must be reported,
+                    never silently ignored
+      scope      -- "assigned" for "assigned to / owned by / lead owner",
+                    else "created" (who created the lead, or who converted it)
+    """
+    q = question or ""
+    scope = "assigned" if _ASSIGNED.search(q) else "created"
+    emails = _EMAIL.findall(q)
+    if emails:
+        return {"candidates": emails, "explicit": True, "scope": scope}
+    candidates, explicit = [], False
+    for pattern, is_explicit in _PERSON_PATTERNS:
+        for m in pattern.finditer(q):
+            name = m.group(1).strip(" '\"")
+            name = re.sub(r"^(?:user|sales\s*person|salesperson|mr\.?|mrs\.?|ms\.?|miss)\s+", "", name, flags=re.I)
+            if not name or _NOT_A_PERSON.match(name) or len(name) > 60:
+                continue
+            # "for June 2026", "by 10th March": a period, not a person
+            residue = re.sub(r"[\d/.,-]+|\b(?:of|the|st|nd|rd|th|this|last|next)\b", " ", _DATE_WORDS.sub(" ", name.lower()))
+            if not re.search(r"[a-z]", residue):
+                continue
+            if name.lower() in ("leads", "lead", "many leads"):
+                continue
+            if name not in candidates:
+                candidates.append(name)
+                explicit = explicit or is_explicit
+    if not candidates:
+        return None
+    return {"candidates": candidates, "explicit": explicit, "scope": scope}
+
+
+def strip_person(question, person_text):
+    """The question with a person's email / name removed, so 'June Okafor' or
+    'victor2024@x.com' isn't read as a month or a year."""
+    if not person_text:
+        return question
+    return re.sub(re.escape(person_text), " ", question or "", flags=re.I)

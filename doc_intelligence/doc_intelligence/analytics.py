@@ -24,6 +24,8 @@ frappe.get_list() as the current user (so role and User Permission
 restrictions apply), no raw SQL, nothing is written.
 """
 
+import re
+
 import frappe
 from frappe.utils import add_days, flt, fmt_money, getdate, nowdate
 
@@ -35,8 +37,10 @@ from doc_intelligence.doc_intelligence.query_parsing import (
     DateRange,
     describe_range,
     detect_metric,
+    find_lead_user,
     mentions_a_date,
     parse_date_range,
+    strip_person,
     wants_breakdown,
 )
 
@@ -77,7 +81,8 @@ def _require(doctype, why):
 
 def _fields_that_exist(doctype, wanted):
     meta = frappe.get_meta(doctype)
-    return [f for f in wanted if f == "name" or f in ("creation", "modified") or meta.has_field(f)]
+    # name/owner/creation/modified are standard columns on every DocType, not meta fields
+    return [f for f in wanted if f in ("name", "owner", "creation", "modified") or meta.has_field(f)]
 
 
 def _date_filters(fieldname, start, end, is_datetime=False):
@@ -158,7 +163,7 @@ def resolve_company(question="", explicit=None):
 
 
 def _result(metric, value, value_type, rng, *, currency=None, company=None, title=None,
-            subtitle=None, sections=None, note=None, row_count=None):
+            subtitle=None, sections=None, note=None, row_count=None, user_scope=None):
     if value_type == "currency":
         value = flt(value, 2)
     return {
@@ -176,6 +181,8 @@ def _result(metric, value, value_type, rng, *, currency=None, company=None, titl
         "sections": sections or [],
         "note": note,
         "count": row_count if row_count is not None else (value if value_type == "count" else 0),
+        "user": user_scope["user"] if user_scope else None,
+        "user_scope": user_scope["scope"] if user_scope else None,
     }
 
 
@@ -190,12 +197,80 @@ def _col(key, label, type_="text", **extra):
 
 
 # ---------------------------------------------------------------------------
+# Per-user scope: "created by X" / "converted by X" / "assigned to X"
+# ---------------------------------------------------------------------------
+
+def resolve_user(candidates):
+    """The User a question names. Tries each candidate (emails first) against
+    user IDs/emails, full names and first/last names, case-insensitively.
+    Returns (user_id, full_name, matched_text). Raises a plain-English
+    CopilotError when nothing matches or several users match -- never
+    silently falls back to "all users"."""
+    users = frappe.get_all("User", filters={"name": ["not in", ["Guest"]]},
+                           fields=["name", "email", "full_name", "first_name", "last_name", "enabled"])
+    tried = []
+    for raw in candidates:
+        text = (raw or "").strip().strip("'\"").lower()
+        if not text:
+            continue
+        tried.append(raw)
+        exact = [u for u in users if text in ((u.name or "").lower(), (u.email or "").lower())]
+        if exact:
+            u = exact[0]
+            return u.name, u.full_name or u.name, raw
+        for test in (
+            lambda u: (u.full_name or "").strip().lower() == text,
+            lambda u: text in ((u.first_name or "").lower(), (u.last_name or "").lower()),
+            lambda u: len(text) >= 3 and text in (u.full_name or "").lower(),
+        ):
+            hits = [u for u in users if test(u)]
+            enabled = [u for u in hits if u.enabled]
+            hits = enabled or hits
+            if len(hits) == 1:
+                return hits[0].name, hits[0].full_name or hits[0].name, raw
+            if len(hits) > 1:
+                names = ", ".join(f"{u.full_name} ({u.name})" for u in hits[:6])
+                raise CopilotError(f"More than one user matches '{raw}': {names}. Use the user's email address.")
+    raise CopilotError(
+        f"No user matches '{', '.join(tried)}'. Check the spelling, or use the user's email address "
+        "(as shown in the User list).")
+
+
+def _scope_words(user_scope):
+    """(field on Lead, phrase) for a per-user lead question."""
+    if user_scope["scope"] == "assigned":
+        return "lead_owner", f"assigned to {user_scope['full_name']} (Lead Owner)"
+    return "owner", f"created by {user_scope['full_name']}"
+
+
+def _leads_with_owner(lead_names, user_id):
+    """The subset of lead_names whose Lead Owner is user_id."""
+    names = list(lead_names)
+    keep = set()
+    for i in range(0, len(names), 500):
+        keep.update(frappe.get_list("Lead", filters=[["name", "in", names[i:i + 500]], ["lead_owner", "=", user_id]],
+                                    pluck="name", limit_page_length=0))
+    return keep
+
+
+# ---------------------------------------------------------------------------
 # Leads
 # ---------------------------------------------------------------------------
 
-def _leads_created(rng):
+def _leads_created(rng, user_scope=None):
     _require("Lead", "Counting leads")
     filters = _date_filters("creation", rng.start if rng else None, rng.end if rng else None, is_datetime=True)
+    period_filters = list(filters)
+    who, other_note = "", None
+    if user_scope:
+        field, who = _scope_words(user_scope)
+        filters = filters + [[field, "=", user_scope["user"]]]
+        # The other way a lead "belongs" to someone, so the client can see both.
+        other_field = "owner" if field == "lead_owner" else "lead_owner"
+        other = _count("Lead", period_filters + [[other_field, "=", user_scope["user"]]])
+        other_note = (f"{other} lead{'' if other == 1 else 's'} in this period "
+                      + (f"were created by {user_scope['full_name']}." if other_field == "owner"
+                         else f"have {user_scope['full_name']} as Lead Owner (assigned)."))
     total = _count("Lead", filters)
 
     sections = []
@@ -210,21 +285,27 @@ def _leads_created(rng):
             "rows": sorted(({"status": r.status or "(none)", "total": int(r.total)} for r in by_status),
                            key=lambda r: -r["total"]),
         })
-        fields = _fields_that_exist("Lead", ["name", "lead_name", "company_name", "status", "source", "creation"])
+        fields = _fields_that_exist("Lead", ["name", "lead_name", "company_name", "status", "source", "lead_owner",
+                                             "owner", "creation"])
         rows = frappe.get_list("Lead", filters=filters, fields=fields, order_by="creation desc",
                                limit_page_length=LIST_LIMIT)
         cols = [_col("name", "Lead", "link", doctype="Lead")]
         labels = {"lead_name": "Name", "company_name": "Organisation", "status": "Status",
-                  "source": "Source", "creation": "Created on"}
+                  "source": "Source", "lead_owner": "Lead Owner", "owner": "Created by", "creation": "Created on"}
         cols += [_col(f, labels[f], "datetime" if f == "creation" else "text") for f in fields if f != "name"]
         sections.append({
             "title": "Leads" + (f" (latest {LIST_LIMIT} of {total})" if total > LIST_LIMIT else ""),
             "columns": cols, "rows": rows,
         })
 
-    return _result("leads_created", total, "count", rng, sections=sections,
-                   subtitle=f"{total} lead{'' if total == 1 else 's'} created · {describe_range(rng)}",
-                   note="Based on each Lead's creation date.")
+    title = f"Leads {who}" if who else None
+    note = "Based on each Lead's creation date."
+    if user_scope:
+        note += (" 'Created by' is the user who entered the Lead; 'Lead Owner' is the user it is assigned to. "
+                 + other_note)
+    return _result("leads_created", total, "count", rng, sections=sections, title=title,
+                   subtitle=f"{total} lead{'' if total == 1 else 's'} {who or 'created'} · {describe_range(rng)}",
+                   note=note, user_scope=user_scope)
 
 
 def _first_conversions(doctype, type_field, date_field, rng):
@@ -233,7 +314,7 @@ def _first_conversions(doctype, type_field, date_field, rng):
     because another one was made during it. Cancelled documents are ignored."""
     base = [[type_field, "=", "Lead"], ["docstatus", "<", 2]]
     in_period = base + _date_filters(date_field, rng.start if rng else None, rng.end if rng else None)
-    fields = _fields_that_exist(doctype, ["name", "party_name", "customer_name", date_field, "status"])
+    fields = _fields_that_exist(doctype, ["name", "party_name", "customer_name", date_field, "status", "owner"])
     docs = frappe.get_list(doctype, filters=in_period, fields=fields,
                            order_by=f"{date_field} asc, creation asc", limit_page_length=0)
 
@@ -259,13 +340,25 @@ def _first_conversions(doctype, type_field, date_field, rng):
     return first_by_lead, docs_by_lead, len(docs)
 
 
-def _leads_converted(metric, rng):
+def _converted_by_user(first_by_lead, user_scope):
+    """Keep conversions that belong to the user: made (created) by them, or
+    of leads assigned to them (Lead Owner)."""
+    if not user_scope:
+        return first_by_lead
+    if user_scope["scope"] == "assigned":
+        mine = _leads_with_owner(first_by_lead, user_scope["user"])
+        return {k: v for k, v in first_by_lead.items() if k in mine}
+    return {k: v for k, v in first_by_lead.items() if v.get("owner") == user_scope["user"]}
+
+
+def _leads_converted(metric, rng, user_scope=None):
     doctype, type_field = {
         "leads_to_opportunity": ("Opportunity", "opportunity_from"),
         "leads_to_quotation": ("Quotation", "quotation_to"),
     }[metric]
     _require(doctype, f"Counting leads converted to {doctype}")
     first_by_lead, docs_by_lead, n_docs = _first_conversions(doctype, type_field, "transaction_date", rng)
+    first_by_lead = _converted_by_user(first_by_lead, user_scope)
     total = len(first_by_lead)
 
     rows = sorted(
@@ -276,6 +369,7 @@ def _leads_converted(metric, rng):
             "date": d.transaction_date,
             "status": d.get("status") or "",
             "docs": docs_by_lead.get(lead, 1),
+            "owner": d.get("owner") or "",
         } for lead, d in first_by_lead.items()),
         key=lambda r: (str(r["date"]), r["lead"]),
     )
@@ -290,29 +384,46 @@ def _leads_converted(metric, rng):
                 _col("date", f"{doctype} date", "date"),
                 _col("status", f"{doctype} status"),
                 _col("docs", f"{_plural(doctype)} in period", "int"),
+                _col("owner", f"{doctype} made by"),
             ],
             "rows": rows[:LIST_LIMIT],
         })
     noun = "lead" if total == 1 else "leads"
+    note = (f"A lead counts as converted on the date of its first {doctype} made out to that lead "
+            f"(cancelled ones ignored); leads that already had one earlier aren't counted again.")
+    title, who = None, ""
+    if user_scope:
+        if user_scope["scope"] == "assigned":
+            who = f"assigned to {user_scope['full_name']}"
+            note += f" Only leads whose Lead Owner is {user_scope['full_name']}."
+        else:
+            who = f"by {user_scope['full_name']}"
+            note += f" Only conversions where {user_scope['full_name']} made that first {doctype}."
+        title = f"Leads converted to {doctype} {who}"
     return _result(
-        metric, total, "count", rng, sections=sections,
-        subtitle=f"{total} {noun} got their first {doctype} · {n_docs} {_plural(doctype, n_docs)} "
-                 f"made for leads · {describe_range(rng)}",
-        note=f"A lead counts as converted on the date of its first {doctype} made out to that lead "
-             f"(cancelled ones ignored); leads that already had one earlier aren't counted again.",
-        row_count=total,
+        metric, total, "count", rng, sections=sections, title=title,
+        subtitle=(f"{total} {noun} converted to {doctype} {who} · {describe_range(rng)}" if user_scope else
+                  f"{total} {noun} got their first {doctype} · {n_docs} {_plural(doctype, n_docs)} "
+                  f"made for leads · {describe_range(rng)}"),
+        note=note, row_count=total, user_scope=user_scope,
     )
 
 
-def _leads_to_customer(rng):
+def _leads_to_customer(rng, user_scope=None):
     _require("Customer", "Counting leads converted to customers")
     filters = [["lead_name", "is", "set"]] + _date_filters(
         "creation", rng.start if rng else None, rng.end if rng else None, is_datetime=True)
+    if user_scope and user_scope["scope"] == "assigned":
+        leads = frappe.get_list("Customer", filters=filters, pluck="lead_name", limit_page_length=0)
+        mine = _leads_with_owner(set(leads), user_scope["user"])
+        filters = filters + [["lead_name", "in", list(mine) or ["__none__"]]]
+    elif user_scope:
+        filters = filters + [["owner", "=", user_scope["user"]]]
     total = _count("Customer", filters)
     sections = []
     if total:
         rows = frappe.get_list("Customer", filters=filters,
-                               fields=["name", "customer_name", "lead_name", "creation"],
+                               fields=["name", "customer_name", "lead_name", "owner", "creation"],
                                order_by="creation desc", limit_page_length=LIST_LIMIT)
         sections.append({
             "title": "Customers created from leads" + (f" (latest {LIST_LIMIT} of {total})" if total > LIST_LIMIT else ""),
@@ -321,12 +432,23 @@ def _leads_to_customer(rng):
                 _col("name", "Customer", "link", doctype="Customer"),
                 _col("customer_name", "Customer name"),
                 _col("creation", "Converted on", "datetime"),
+                _col("owner", "Converted by"),
             ],
             "rows": rows,
         })
-    return _result("leads_to_customer", total, "count", rng, sections=sections,
-                   subtitle=f"{total} lead{'' if total == 1 else 's'} became customers · {describe_range(rng)}",
-                   note="Counts Customers created from a Lead (Customer's 'From Lead' field), by the Customer's creation date.")
+    note = "Counts Customers created from a Lead (Customer's 'From Lead' field), by the Customer's creation date."
+    title, who = None, ""
+    if user_scope:
+        if user_scope["scope"] == "assigned":
+            who = f"assigned to {user_scope['full_name']}"
+            note += f" Only leads whose Lead Owner is {user_scope['full_name']}."
+        else:
+            who = f"by {user_scope['full_name']}"
+            note += f" Only Customers created by {user_scope['full_name']}."
+        title = f"Leads converted to Customer {who}"
+    return _result("leads_to_customer", total, "count", rng, sections=sections, title=title,
+                   subtitle=f"{total} lead{'' if total == 1 else 's'} became customers{' ' + who if who else ''} · {describe_range(rng)}",
+                   note=note, user_scope=user_scope)
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +678,8 @@ def _pnl(metric, company, rng, breakdown):
 # Entry points
 # ---------------------------------------------------------------------------
 
-def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=False, question=""):
+def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=False, question="",
+               user=None, user_scope="created", any_conversion=False):
     """Compute one metric. from_date/to_date are dates/ISO strings or None.
     For receivable/payable only to_date matters (the 'as of' date, default
     today). Revenue/expenses/profit default to the current fiscal year to date."""
@@ -569,11 +692,22 @@ def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=Fal
 
     if metric in LEAD_METRICS:
         rng = DateRange(start, end) if (start or end) else None
+        scope = None
+        if user:
+            user_id, full_name, _ = resolve_user([user])
+            scope = {"user": user_id, "full_name": full_name,
+                     "scope": "assigned" if user_scope == "assigned" else "created"}
         if metric == "leads_created":
-            return _leads_created(rng)
+            return _leads_created(rng, scope)
+        if scope and any_conversion and metric == "leads_to_customer":
+            return _any_conversion(rng, scope)
         if metric == "leads_to_customer":
-            return _leads_to_customer(rng)
-        return _leads_converted(metric, rng)
+            result = _leads_to_customer(rng, scope)
+        else:
+            result = _leads_converted(metric, rng, scope)
+        if scope:
+            result["sections"].insert(0, _conversion_summary(rng, scope))
+        return result
 
     company = resolve_company(question, explicit=company)
     today = getdate(nowdate())
@@ -595,26 +729,100 @@ def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=Fal
     return result
 
 
+def _any_conversion(rng, scope):
+    """'How many leads did X convert?' with no target named: leads that X
+    converted to anything (Opportunity, Quotation or Customer), each lead
+    counted once, with the split by kind."""
+    parts = {
+        "Opportunity": _leads_converted("leads_to_opportunity", rng, scope),
+        "Quotation": _leads_converted("leads_to_quotation", rng, scope),
+        "Customer": _leads_to_customer(rng, scope),
+    }
+    rows, seen = [], set()
+    for kind, res in parts.items():
+        sec = next((x for x in res["sections"] if x["title"].startswith(("Converted leads", "Customers created"))), None)
+        for r in (sec["rows"] if sec else []):
+            lead = r.get("lead") or r.get("lead_name")
+            seen.add(lead)
+            rows.append({"lead": lead, "to": kind, "doc": r.get("doc") or r.get("name"),
+                         "doctype": "Customer" if kind == "Customer" else kind,
+                         "date": str(r.get("date") or r.get("creation") or "")[:10]})
+    total = len(seen)
+    who = (f"assigned to {scope['full_name']}" if scope["scope"] == "assigned" else f"by {scope['full_name']}")
+    sections = [{
+        "title": f"All conversions {who}",
+        "columns": [_col("to", "Converted to"), _col("total", "Leads", "int")],
+        "rows": [{"to": k, "total": int(v["value"])} for k, v in parts.items()],
+    }]
+    if rows:
+        sections.append({
+            "title": "Conversions",
+            "columns": [_col("lead", "Lead", "link", doctype="Lead"), _col("to", "Converted to"),
+                        _col("doc", "Document", "link", doctype_key="doctype"), _col("date", "Date", "date")],
+            "rows": sorted(rows, key=lambda r: (r["date"], r["lead"]))[:LIST_LIMIT],
+        })
+    note = ("A lead counts once even if it reached more than one stage. " + (
+        f"Only leads whose Lead Owner is {scope['full_name']}." if scope["scope"] == "assigned"
+        else f"Only conversions {scope['full_name']} made (the user who created the Opportunity, Quotation or Customer)."))
+    return _result("leads_to_customer", total, "count", rng, sections=sections,
+                   title=f"Leads converted {who}",
+                   subtitle=f"{total} lead{'' if total == 1 else 's'} converted {who} · {describe_range(rng)}",
+                   note=note, user_scope=scope)
+
+
+def _conversion_summary(rng, scope):
+    """All three conversion counts for one user, so "how many leads did X
+    convert" is answered whichever kind of conversion the client means."""
+    rows = []
+    for metric, label in (("leads_to_opportunity", "Opportunity"), ("leads_to_quotation", "Quotation"),
+                          ("leads_to_customer", "Customer")):
+        try:
+            r = (_leads_to_customer(rng, scope) if metric == "leads_to_customer"
+                 else _leads_converted(metric, rng, scope))
+            rows.append({"to": label, "total": int(r["value"])})
+        except CopilotError:
+            continue
+    who = (f"assigned to {scope['full_name']}" if scope["scope"] == "assigned" else f"by {scope['full_name']}")
+    return {"title": f"All conversions {who}", "columns": [_col("to", "Converted to"), _col("total", "Leads", "int")],
+            "rows": rows}
+
+
 def answer_if_recognised(question, user=None):
     """Fast path, no LLM: if the question is clearly one of the metrics and any
     period it mentions can be parsed, answer it directly. Returns None to hand
     the question to the LLM planner (not a metric, or a period phrase we can't
     read — better the planner works it out than we silently use the wrong one)."""
     metric = detect_metric(question)
+    person = find_lead_user(question) if (metric in LEAD_METRICS or (not metric and "lead" in (question or "").lower())) else None
+    if not metric and person:
+        metric = "leads_created"       # "Victor's leads this year"
     if not metric:
         return None
+    # A person named in a lead question is resolved BEFORE anything is
+    # counted: an unknown name is an error, never "all leads".
+    user_id = user_scope = None
+    period_text = question
+    if person:
+        user_id, _, matched = resolve_user(person["candidates"])
+        user_scope = person["scope"]
+        period_text = strip_person(question, matched)   # "June Okafor" is not June
     company = None if metric in LEAD_METRICS else resolve_company(question)
     today = getdate(nowdate())
-    rng = parse_date_range(question, today, dayfirst=_date_format_is_dayfirst(),
+    rng = parse_date_range(period_text, today, dayfirst=_date_format_is_dayfirst(),
                            fiscal_year=_fiscal_year_resolver(company) if company else None)
-    if rng is None and mentions_a_date(question):
+    if rng is None and mentions_a_date(period_text):
         return None
-    breakdown = wants_breakdown(question)
+    breakdown = wants_breakdown(period_text)
+    # "converted by X" with no target: any conversion, not only to Customer
+    any_conversion = bool(person and metric == "leads_to_customer"
+                          and not re.search(r"\bcustomers?\b", question or "", re.I))
     result = run_metric(metric, rng.start if rng else None, rng.end if rng else None,
-                        company=company, breakdown=breakdown, question=question)
+                        company=company, breakdown=breakdown, question=question,
+                        user=user_id, user_scope=user_scope or "created", any_conversion=any_conversion)
     result["plan"] = {
         "action": "metric", "metric": metric, "from_date": result["from_date"], "to_date": result["to_date"],
         "company": result.get("company"), "breakdown": breakdown, "source": "rules",
+        "user": user_id, "user_scope": user_scope,
     }
     return result
 
@@ -637,4 +845,9 @@ def validate_metric_plan(plan):
             raise CopilotError(f"The AI proposed an invalid date: {val!r}.")
     company = plan.get("company")
     clean["company"] = company if isinstance(company, str) and company.strip() and len(company) <= 140 else None
+    user = plan.get("user")
+    clean["user"] = user.strip() if isinstance(user, str) and user.strip() and len(user) <= 140 else None
+    clean["user_scope"] = "assigned" if plan.get("user_scope") == "assigned" else "created"
+    if clean["user"] and metric not in LEAD_METRICS:
+        clean["user"] = None
     return clean

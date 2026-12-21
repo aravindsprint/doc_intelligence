@@ -206,6 +206,8 @@ Output schema (all keys required unless noted):
   "to_date": "YYYY-MM-DD" | null,         // ONLY for metric
   "breakdown": true | false,              // ONLY for metric
   "company": "<company name>" | null,     // ONLY for metric, only if the user named one
+  "user": "<email or name>" | null,       // ONLY for lead metrics, only if a person is named
+  "user_scope": "created" | "assigned",   // ONLY with "user": "assigned" for assigned to / owned by / lead owner
   "note": "<one short sentence of what you're about to do, shown to the user>"
 }
 
@@ -227,6 +229,9 @@ metrics — they are computed from ERPNext's ledgers, which list/count over one 
     leads_to_opportunity — leads converted to an opportunity in a period
     leads_to_quotation   — leads converted to a quotation in a period
     leads_to_customer    — leads converted to a customer in a period
+  For lead metrics about one person ("created by X", "converted by X", "X's leads", an email), set "user" \
+to that email or name exactly as written; "user_scope" "created" means the person created the lead (or made \
+the conversion), "assigned" means the person is the Lead Owner. Never answer such a question without "user".
     receivable           — amount customers owe us (accounts receivable / debtors), as of to_date
     payable              — amount we owe suppliers (accounts payable / creditors), as of to_date
     revenue              — income / sales revenue / turnover for a period
@@ -421,7 +426,8 @@ def execute_plan(plan, user=None):
         from doc_intelligence.doc_intelligence.analytics import run_metric
 
         return run_metric(plan["metric"], plan.get("from_date"), plan.get("to_date"),
-                          company=plan.get("company"), breakdown=plan.get("breakdown"))
+                          company=plan.get("company"), breakdown=plan.get("breakdown"),
+                          user=plan.get("user"), user_scope=plan.get("user_scope") or "created")
 
     doctype = plan["doctype"]
     filters = plan["filters"]
