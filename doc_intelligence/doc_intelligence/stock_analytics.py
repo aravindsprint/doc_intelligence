@@ -313,6 +313,52 @@ def stock_balance(company, as_of=None, item=None, warehouse=None, item_group=Non
 
 
 # ---------------------------------------------------------------------------
+# Warehouses
+# ---------------------------------------------------------------------------
+
+def warehouse_list(company):
+    currency = frappe.get_cached_value("Company", company, "default_currency")
+    _require("Warehouse", "The warehouse list")
+    meta = frappe.get_meta("Warehouse")
+    fields = ["name", "warehouse_name", "parent_warehouse", "is_group"]
+    fields += [f for f in ("warehouse_type", "disabled") if meta.has_field(f)]
+    whs = frappe.get_list("Warehouse", filters={"company": company}, fields=fields, order_by="lft asc",
+                          limit_page_length=0)
+    active = [w for w in whs if not w.get("disabled")]
+    leaves = [w for w in active if not w.is_group]
+    groups = [w for w in active if w.is_group]
+    stock = {}
+    if leaves and frappe.has_permission("Bin", ptype="read"):
+        for b in frappe.get_list("Bin", filters=[["warehouse", "in", [w.name for w in leaves]]],
+                                 fields=["warehouse", "actual_qty", "stock_value"], limit_page_length=0):
+            s = stock.setdefault(b.warehouse, {"items": 0, "value": 0.0})
+            if abs(flt(b.actual_qty)) > 1e-6 or abs(flt(b.stock_value)) >= 0.005:
+                s["items"] += 1
+                s["value"] += flt(b.stock_value)
+    rows = [{"warehouse": w.name, "parent": w.parent_warehouse or "", "type": w.get("warehouse_type") or "",
+             "items": stock.get(w.name, {}).get("items", 0),
+             "value": flt(stock.get(w.name, {}).get("value", 0), 2)} for w in leaves]
+    rows.sort(key=lambda r: (-r["value"], r["warehouse"]))
+    has_type = any(r["type"] for r in rows)
+    sections = [{
+        "title": "Warehouses",
+        "columns": [_col("warehouse", "Warehouse", "link", doctype="Warehouse"), _col("parent", "Under"),
+                    *([_col("type", "Type")] if has_type else []),
+                    _col("items", "Items in stock", "int"), _col("value", "Stock value", "currency")],
+        "rows": rows,
+    }]
+    disabled = len(whs) - len(active)
+    note = ("Counts the warehouses stock can be kept in; group warehouses are not counted"
+            + (f", nor the {disabled} disabled one{'' if disabled == 1 else 's'}" if disabled else "") + ". "
+            + (f"Group warehouses: {', '.join(g.name for g in groups)}." if groups else ""))
+    with_stock = sum(1 for r in rows if r["items"])
+    return _metric("warehouses", len(rows), "count", DateRange(None, None), currency, company,
+                   title="Warehouses",
+                   subtitle=f"{company} · {with_stock} with stock today · {len(rows) - with_stock} empty",
+                   sections=sections, note=note)
+
+
+# ---------------------------------------------------------------------------
 # Low / out of stock
 # ---------------------------------------------------------------------------
 

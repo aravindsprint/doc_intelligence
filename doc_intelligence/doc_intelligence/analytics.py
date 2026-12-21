@@ -63,6 +63,7 @@ METRIC_TITLES = {
     "stock_balance": "Stock value",
     "low_stock": "Low / out-of-stock items",
     "stock_movement": "Stock movement",
+    "warehouses": "Warehouses",
 }
 
 AGEING_BUCKETS = [
@@ -727,7 +728,9 @@ def run_metric(metric, from_date=None, to_date=None, company=None, breakdown=Fal
             item = sa.resolve_stock_filter("item", item, company)
             warehouse = sa.resolve_stock_filter("warehouse", warehouse, company)
             item_group = sa.resolve_stock_filter("item_group", item_group, company)
-        if metric == "stock_balance":
+        if metric == "warehouses":
+            result = sa.warehouse_list(company)
+        elif metric == "stock_balance":
             result = sa.stock_balance(company, end, item, warehouse, item_group)
         elif metric == "low_stock":
             result = sa.low_stock(company, item, warehouse, item_group, threshold)
