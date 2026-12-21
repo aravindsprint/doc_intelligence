@@ -333,6 +333,7 @@ function open_txn_dialog(frm, txn_type) {
                         <td style="text-align:right">${flt(it.qty)}</td><td>${esc(it.uom || "Nos")}</td>
                         ${has_rate ? `<td style="text-align:right">${money(it.rate)}</td>
                         <td style="text-align:right">${money(flt(it.qty || 1) * flt(it.rate))}</td>` : ""}
+                        ${di_stock_cell(it, i)}
                     </tr>`;
                 }).join("");
                 const span = 5;
@@ -340,15 +341,15 @@ function open_txn_dialog(frm, txn_type) {
                     ? `<tr><td colspan="${span}" style="text-align:right">${esc(tax.description || "Tax")}
                         ${tax.account ? `<br><small style="color:#64748b">posts to ${esc(tax.account)}</small>`
                                       : `<br><small style="color:#b91c1c">no tax account found — will be skipped</small>`}</td>
-                        <td style="text-align:right">${money(tax.amount)}</td></tr>` : "";
+                        <td style="text-align:right">${money(tax.amount)}</td><td></td></tr>` : "";
                 const foot = has_rate ? `<tfoot>
-                        <tr><td colspan="${span}" style="text-align:right">Net total</td><td style="text-align:right">${money(net)}</td></tr>
+                        <tr><td colspan="${span}" style="text-align:right">Net total</td><td style="text-align:right">${money(net)}</td><td></td></tr>
                         ${tax_row}
                         <tr><td colspan="${span}" style="text-align:right"><b>Grand total</b></td>
-                            <td style="text-align:right"><b>${money(net + (tax.account ? flt(tax.amount) : 0))}</b></td></tr>
+                            <td style="text-align:right"><b>${money(net + (tax.account ? flt(tax.amount) : 0))}</b></td><td></td></tr>
                     </tfoot>` : "";
                 return `<table class="table table-bordered table-sm" style="font-size:12px">
-                    <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>UOM</th>${has_rate ? "<th>Rate</th><th>Amount</th>" : ""}</tr></thead>
+                    <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>UOM</th>${has_rate ? "<th>Rate</th><th>Amount</th>" : ""}<th title="Track this item in inventory">Stock</th></tr></thead>
                     <tbody>${rows}</tbody>${foot}</table>`;
             })();
 
@@ -418,6 +419,14 @@ function open_txn_dialog(frm, txn_type) {
                 fields.push({fieldtype: "Link", fieldname: "currency", label: "Currency", options: "Currency", default: cur});
             }
 
+            if (data.default_warehouse !== undefined && data.default_warehouse !== null || ["Purchase Order", "Sales Order", "Material Request"].includes(txn_type)) {
+                const wlabel = txn_type === "Purchase Order" ? "Receive stock into warehouse"
+                    : txn_type === "Sales Order" ? "Deliver stock from warehouse" : "Warehouse";
+                fields.push({fieldtype: "Link", fieldname: "warehouse", label: wlabel, options: "Warehouse",
+                             default: data.default_warehouse || "",
+                             description: "Used for the lines ticked as Stock.",
+                             get_query: () => ({filters: {company: d.get_value("company"), is_group: 0, disabled: 0}})});
+            }
             fields.push({fieldtype: "Section Break", label: cur && has_rate ? `Items (${esc(cur)})` : "Items"});
             fields.push({fieldtype: "HTML", fieldname: "items_html", options: items_html});
 
@@ -477,6 +486,7 @@ function open_txn_dialog(frm, txn_type) {
                 },
             });
             d.show();
+            di_bind_stock_ticks(d, data.items || []);
         },
         error() { frappe.hide_progress(); },
     });
@@ -698,21 +708,22 @@ function di_show_purchase_invoice_dialog(frm, data) {
             <td>${esc(it.uom || "Nos")}</td>
             <td style="text-align:right">${money(it.rate)}</td>
             <td style="text-align:right">${money(flt(it.qty || 1) * flt(it.rate))}</td>
+            ${di_stock_cell(it, i)}
         </tr>`).join("");
     const tax_row = tax.amount
         ? `<tr><td colspan="5" style="text-align:right">${esc(tax.description || "Tax")}
                ${tax.account ? `<br><small style="color:#64748b">posts to ${esc(tax.account)}</small>`
                              : `<br><small style="color:#b91c1c">no tax account found — will be skipped</small>`}</td>
-               <td style="text-align:right">${money(tax.amount)}</td></tr>`
+               <td style="text-align:right">${money(tax.amount)}</td><td></td></tr>`
         : "";
     const items_html = `<table class="table table-bordered table-sm" style="font-size:12px">
-        <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>UOM</th><th>Rate</th><th>Amount</th></tr></thead>
+        <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>UOM</th><th>Rate</th><th>Amount</th><th title="Track this item in inventory">Stock</th></tr></thead>
         <tbody>${rows}</tbody>
         <tfoot>
-            <tr><td colspan="5" style="text-align:right">Net total</td><td style="text-align:right">${money(net)}</td></tr>
+            <tr><td colspan="5" style="text-align:right">Net total</td><td style="text-align:right">${money(net)}</td><td></td></tr>
             ${tax_row}
             <tr><td colspan="5" style="text-align:right"><b>Grand total</b></td>
-                <td style="text-align:right"><b>${money(net + (tax.account ? flt(tax.amount) : 0))}</b></td></tr>
+                <td style="text-align:right"><b>${money(net + (tax.account ? flt(tax.amount) : 0))}</b></td><td></td></tr>
         </tfoot></table>`;
 
     const supplier_note = data.matched_supplier
@@ -761,6 +772,11 @@ function di_show_purchase_invoice_dialog(frm, data) {
         {fieldtype: "Link", fieldname: "company", label: "Company", options: "Company", reqd: 1, default: data.company || frappe.defaults.get_default("company")},
         {fieldtype: "Select", fieldname: "naming_series", label: "Series",
          options: (data.naming_series_options || []).join("\n"), default: data.naming_series || ""},
+        {fieldtype: "Check", fieldname: "update_stock", default: data.update_stock ? 1 : 0,
+         label: "Update Stock: receive the Stock lines into the warehouse when this invoice is submitted"},
+        {fieldtype: "Link", fieldname: "set_warehouse", label: "Warehouse", options: "Warehouse",
+         default: data.default_warehouse || "", depends_on: "eval:doc.update_stock",
+         get_query: () => ({filters: {company: d.get_value("company"), is_group: 0, disabled: 0}})},
         {fieldtype: "Section Break", label: `Items (${esc(cur)})`},
         {fieldtype: "HTML", fieldname: "items_html", options: items_html},
         {fieldtype: "Section Break", label: "Remarks"},
@@ -807,6 +823,8 @@ function di_show_purchase_invoice_dialog(frm, data) {
                     tax_rate: tax.rate || 0,
                     tax_description: tax.description || "",
                     tax_account: tax.account || "",
+                    update_stock: values.update_stock ? 1 : 0,
+                    set_warehouse: values.set_warehouse || "",
                 },
                 callback(r) {
                     frappe.hide_progress();
@@ -815,6 +833,7 @@ function di_show_purchase_invoice_dialog(frm, data) {
                     const made = [];
                     if (res.created && res.created.supplier) made.push(`supplier ${res.created.supplier}`);
                     if (res.created && res.created.items.length) made.push(`${res.created.items.length} new item(s)`);
+                    if (res.update_stock && res.warehouse) made.push(`stock lines go into ${res.warehouse} when submitted`);
                     frappe.show_alert({message: `Purchase Invoice ${res.name} created (${format_currency(res.grand_total, res.currency)})`
                         + (made.length ? ` · also created ${made.join(" and ")}` : ""), indicator: "green"}, 8);
                     (res.warnings || []).forEach(w => frappe.msgprint(w));
@@ -825,4 +844,22 @@ function di_show_purchase_invoice_dialog(frm, data) {
         }
     });
     d.show();
+    di_bind_stock_ticks(d, data.items || []);
+}
+
+
+// "Stock" tick for a review-screen line. Existing items keep their own type
+// (shown, not editable); new items start from the Doc Intelligence setting.
+function di_stock_cell(it, i) {
+    const locked = cint(it.stock_locked);
+    const title = locked ? "Existing item: its stock setting is kept" : "Tick to track this new item in inventory";
+    return `<td style="text-align:center"><input type="checkbox" class="di-stock-tick" data-idx="${i}"
+        title="${title}" ${cint(it.is_stock_item) ? "checked" : ""} ${locked ? "disabled" : ""}></td>`;
+}
+
+function di_bind_stock_ticks(d, items) {
+    d.$wrapper.on("change", ".di-stock-tick", (e) => {
+        const i = cint($(e.currentTarget).attr("data-idx"));
+        if (items[i]) items[i].is_stock_item = e.currentTarget.checked ? 1 : 0;
+    });
 }

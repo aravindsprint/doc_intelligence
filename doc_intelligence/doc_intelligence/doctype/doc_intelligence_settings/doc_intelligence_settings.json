@@ -177,6 +177,36 @@
    "label": "Max Tokens Per Request",
    "fieldtype": "Int",
    "default": 2000
+  },
+  {
+   "fieldname": "sb_inventory",
+   "fieldtype": "Section Break",
+   "label": "Scanned Documents: Inventory"
+  },
+  {
+   "fieldname": "scan_items_as_stock",
+   "fieldtype": "Check",
+   "default": "1",
+   "label": "New items from scanned documents are stock items",
+   "description": "Pre-ticks the Stock box for new lines on the review screen (lines that look like services, such as freight or installation, stay unticked). The reviewer can change each line."
+  },
+  {
+   "fieldname": "scan_update_stock",
+   "fieldtype": "Check",
+   "default": "1",
+   "label": "Receive stock when creating a Purchase Invoice",
+   "description": "Pre-ticks Update Stock on the Purchase Invoice review screen, so submitting the invoice puts the stock lines into the warehouse without a separate Purchase Receipt."
+  },
+  {
+   "fieldname": "cb_inventory",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "scan_default_warehouse",
+   "fieldtype": "Link",
+   "options": "Warehouse",
+   "label": "Default warehouse for scanned stock",
+   "description": "Leave empty to use Stock Settings' default warehouse, or the company's first warehouse."
   }
  ],
  "permissions": [

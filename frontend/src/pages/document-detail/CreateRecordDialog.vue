@@ -240,11 +240,11 @@
 
           <label class="di-label" style="margin-top:14px">Line items</label>
           <table class="di-item-table">
-            <thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>UOM</th><th></th></tr></thead>
+            <thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>UOM</th><th v-if="showStock" title="Track this item in inventory">Stock</th><th></th></tr></thead>
             <tbody>
               <tr v-for="(it, i) in items" :key="i">
                 <td>
-                  <input v-model="it.item_name" class="di-input" @input="it.item_code = null; it.status = 'new'" />
+                  <input v-model="it.item_name" class="di-input" @input="it.item_code = null; it.status = 'new'; it.stock_locked = 0" />
                   <div v-if="mode === 'pi' || mode === 'txn'" class="di-item-status" :class="it.status === 'matched' ? 'ok' : 'new'">
                     {{ it.status === 'matched' ? `✓ Item ${it.item_code}` : 'New item will be created' }}
                   </div>
@@ -252,11 +252,29 @@
                 <td><input v-model.number="it.qty" type="number" class="di-input" /></td>
                 <td><input v-model.number="it.rate" type="number" class="di-input" /></td>
                 <td><input v-model="it.uom" class="di-input" /></td>
+                <td v-if="showStock" class="di-stock-cell">
+                  <input type="checkbox" :checked="!!it.is_stock_item" :disabled="!!it.stock_locked"
+                         :title="it.stock_locked ? 'Existing item: its stock setting is kept' : 'Tick to track this new item in inventory'"
+                         @change="it.is_stock_item = $event.target.checked ? 1 : 0" />
+                </td>
                 <td><button class="di-btn secondary" @click="items.splice(i,1)">✕</button></td>
               </tr>
             </tbody>
           </table>
-          <button class="di-btn secondary" style="margin-top:8px" @click="items.push({ item_name:'', qty:1, rate:0, uom:'Nos' })">+ Add line</button>
+          <button class="di-btn secondary" style="margin-top:8px" @click="items.push({ item_name:'', qty:1, rate:0, uom:'Nos', is_stock_item: newLineStockDefault, stock_locked: 0 })">+ Add line</button>
+
+          <div v-if="showStock && hasStockLines" class="di-stock-box">
+            <label v-if="mode === 'pi'" class="di-checkbox-row">
+              <input type="checkbox" v-model="updateStock" />
+              Update Stock: receive the Stock lines into the warehouse when this invoice is submitted
+            </label>
+            <div v-if="mode !== 'pi' || updateStock">
+              <label class="di-label">{{ warehouseLabel }}</label>
+              <select v-model="warehouse" class="di-input">
+                <option v-for="w in warehouses" :key="w.name" :value="w.name">{{ w.name }}</option>
+              </select>
+            </div>
+          </div>
 
           <div v-if="mode === 'pi' || (mode === 'txn' && target !== 'Material Request')" class="di-pi-totals">
             <div><span>Net total</span><span>{{ fmtMoney(piNetTotal) }}</span></div>
@@ -310,6 +328,7 @@
             Draft total {{ fmtMoney(created.grand_total) }}
             <template v-if="created.created && created.created.supplier"> · new supplier {{ created.created.supplier }}</template>
             <template v-if="created.created && created.created.items && created.created.items.length"> · {{ created.created.items.length }} new item(s)</template>
+            <template v-if="created.update_stock && created.warehouse"> · stock lines go into {{ created.warehouse }} when submitted</template>
           </div>
           <div v-for="(w, wi) in (created.warnings || [])" :key="'cw' + wi" class="di-risk-banner risk-high" style="margin-top:8px">
             <div class="di-risk-detail">{{ w }}</div>
@@ -403,6 +422,22 @@ const supplierMatchConfidence = ref(null)
 const piTax = ref({ amount: 0, rate: 0, description: '', account: null })
 const piSeries = ref(null)
 const piWarnings = ref([])
+const updateStock = ref(false)
+const warehouse = ref('')
+const warehouses = ref([])
+const newLineStockDefault = ref(0)
+const showStock = computed(() => mode.value === 'pi' || (mode.value === 'txn' && target.value !== 'Quotation'))
+const hasStockLines = computed(() => items.value.some(i => i.is_stock_item))
+const warehouseLabel = computed(() => mode.value === 'pi' || target.value === 'Purchase Order' ? 'Receive stock into warehouse'
+  : target.value === 'Sales Order' ? 'Deliver stock from warehouse' : 'Warehouse')
+async function loadWarehouses(company, preferred) {
+  warehouse.value = preferred || ''
+  try {
+    warehouses.value = await getList('Warehouse', {
+      filters: [['company', '=', company], ['is_group', '=', 0], ['disabled', '=', 0]], fields: ['name'], limit: 500 })
+  } catch { warehouses.value = preferred ? [{ name: preferred }] : [] }
+  if (!warehouse.value && warehouses.value.length) warehouse.value = warehouses.value[0].name
+}
 const piNetTotal = computed(() => items.value.reduce((t, it) => t + Number(it.qty || 0) * Number(it.rate || 0), 0))
 function fmtMoney(v) {
   const cur = header.value.currency
@@ -471,6 +506,9 @@ async function extract() {
       piTax.value = { amount: 0, rate: 0, description: '', account: null, ...(res.tax || {}) }
       piSeries.value = res.naming_series || null
       piWarnings.value = res.warnings || []
+      updateStock.value = !!res.update_stock
+      newLineStockDefault.value = (res.items || []).some(i => !i.stock_locked && i.is_stock_item) ? 1 : 0
+      loadWarehouses(header.value.company, res.default_warehouse)
       piValidation.value = res.validation || null
       piDuplicate.value = res.duplicate_of || null
       supplierMatchConfidence.value = res.supplier_match_confidence ?? null
@@ -516,6 +554,9 @@ async function extract() {
       items.value = res.items || []
       piTax.value = { amount: 0, rate: 0, description: '', account: null, ...(res.tax || {}) }
       piWarnings.value = res.warnings || []
+      newLineStockDefault.value = (res.items || []).some(i => !i.stock_locked && i.is_stock_item) ? 1 : 0
+      if (res.default_warehouse !== undefined && res.default_warehouse !== null) loadWarehouses(header.value.company, res.default_warehouse)
+      else warehouses.value = []
       txnValidation.value = res.validation || null
       txnDuplicate.value = res.duplicate_of || null
       partyMatchConfidence.value = res.party_match_confidence ?? null
@@ -570,7 +611,9 @@ async function createRecord() {
         tax_amount: piTax.value.amount || 0,
         tax_rate: piTax.value.rate || 0,
         tax_description: piTax.value.description || '',
-        tax_account: piTax.value.account || ''
+        tax_account: piTax.value.account || '',
+        update_stock: updateStock.value && hasStockLines.value ? 1 : 0,
+        set_warehouse: warehouse.value || ''
       })
     } else if (mode.value === 'entity') {
       res = await api.createEntityDoc(target.value, fields.value)
@@ -588,7 +631,8 @@ async function createRecord() {
           tax_amount: piTax.value.amount || 0,
           tax_rate: piTax.value.rate || 0,
           tax_description: piTax.value.description || '',
-          tax_account: piTax.value.account || ''
+          tax_account: piTax.value.account || '',
+          warehouse: warehouse.value || ''
         },
         items.value,
         confirmDuplicate.value ? 1 : 0
@@ -660,4 +704,7 @@ async function createRecord() {
 .di-pi-totals .grand { font-weight: 700; }
 .di-tax-input { max-width: 160px; text-align: right; }
 .di-created-extra { font-size: 12px; color: var(--di-muted, #64748b); margin-top: 4px; }
+.di-stock-cell { text-align: center; }
+.di-stock-box { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--di-border, #e5e7eb); border-radius: 8px; font-size: 13px; }
+.di-stock-box .di-label { margin-top: 8px; }
 </style>
