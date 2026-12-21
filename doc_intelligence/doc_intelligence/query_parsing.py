@@ -338,7 +338,7 @@ def detect_metric(question):
 
 
 # ---------------------------------------------------------------------------
-# Per-user lead questions: "how many leads has bdo.victor@x.com created this
+# Per-user lead questions: "how many leads has sales.rep@example.com created this
 # year?", "leads converted by Victor in June", "leads assigned to Ada"
 # ---------------------------------------------------------------------------
 
