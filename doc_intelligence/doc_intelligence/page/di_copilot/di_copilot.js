@@ -6,7 +6,7 @@ frappe.pages["di-copilot"].on_page_load = function (wrapper) {
     });
     page.add_action_item("History", () => frappe.set_route("List", "DI Copilot Log"));
 
-    const root = $('<div id="di-cp-root" style="max-width:900px;margin:0 auto;padding:24px 0"></div>')
+    const root = $('<div id="di-cp-root" style="max-width:1200px;margin:0 auto;padding:24px 0"></div>')
         .appendTo($(wrapper).find(".layout-main-section"));
     di_copilot.init(root[0]);
 };

@@ -204,15 +204,29 @@ def _balances(company, as_of, item, warehouse, item_group):
             limit_page_length=0,
         )
     else:
+        # The balance on a date is the LAST ledger entry per item + warehouse
+        # up to that date (qty_after_transaction / stock_value), as ERPNext's
+        # Stock Balance report reads it. Summing actual_qty is wrong: stock
+        # reconciliations record the new quantity, not the change.
         _require("Stock Ledger Entry", "Stock balance on a past date")
-        rows = frappe.get_list(
-            "Stock Ledger Entry",
-            filters=[["company", "=", company], ["warehouse", "in", whs], ["is_cancelled", "=", 0],
-                     ["posting_date", "<=", str(as_of)], *_item_filter(item, item_group)],
-            fields=["item_code", "warehouse", agg_field("sum", "actual_qty", "qty"),
-                    agg_field("sum", "stock_value_difference", "value")],
-            group_by="item_code, warehouse",
-            limit_page_length=0,
+        params = {"company": company, "as_of": str(as_of), "whs": tuple(whs)}
+        item_sql = ""
+        items = [item] if item else _group_items(item_group)
+        if items:
+            item_sql = "and item_code in %(items)s"
+            params["items"] = tuple(items)
+        rows = frappe.db.sql(
+            f"""select item_code, warehouse, qty_after_transaction as qty, stock_value as value
+                from (
+                    select item_code, warehouse, qty_after_transaction, stock_value,
+                           row_number() over (partition by item_code, warehouse
+                                              order by posting_date desc, posting_time desc, creation desc) as rn
+                    from `tabStock Ledger Entry`
+                    where company = %(company)s and is_cancelled = 0 and posting_date <= %(as_of)s
+                      and warehouse in %(whs)s {item_sql}
+                ) last_entry
+                where rn = 1""",
+            params, as_dict=True,
         )
     out = [{"item_code": r.item_code, "warehouse": r.warehouse, "qty": flt(r.qty, 6), "value": flt(r.value, 2)}
            for r in rows if abs(flt(r.qty)) > 1e-6 or abs(flt(r.value)) >= 0.005]
@@ -276,12 +290,14 @@ def stock_balance(company, as_of=None, item=None, warehouse=None, item_group=Non
         items.append({"item_code": p["item_code"], "item_name": it.get("item_name") or "", "qty": _qty(p["qty"]),
                       "uom": it.get("stock_uom") or "", "value": flt(p["value"], 2), "warehouses": p["warehouses"]})
     items.sort(key=lambda r: (-r["value"], -r["qty"]))
+    same_name = all(not r["item_name"] or r["item_name"] == r["item_code"] for r in items)
     sections = []
     if len(by_wh) > 1 or not warehouse:
         sections.append(wh_section)
     sections.append({
         "title": "Items" + (f" (top {LIST_LIMIT} by value of {len(items)})" if len(items) > LIST_LIMIT else ""),
-        "columns": [_col("item_code", "Item", "link", doctype="Item"), _col("item_name", "Item name"),
+        "columns": [_col("item_code", "Item", "link", doctype="Item"),
+                    *([] if same_name else [_col("item_name", "Item name")]),
                     _col("qty", "Qty", "int"), _col("uom", "UOM"), _col("value", "Stock value", "currency"),
                     *([] if warehouse else [_col("warehouses", "Warehouses", "int")])],
         "rows": items[:LIST_LIMIT],
@@ -390,10 +406,36 @@ def stock_movement(company, rng, direction=None, item=None, warehouse=None, item
             *_item_filter(item, item_group)]
     fields = ["item_code", "voucher_type", agg_field("sum", "actual_qty", "qty"),
               agg_field("sum", "stock_value_difference", "value")]
-    rows_in = frappe.get_list("Stock Ledger Entry", filters=base + [["actual_qty", ">", 0]], fields=fields,
+    not_reco = [["voucher_type", "!=", "Stock Reconciliation"]]
+    rows_in = frappe.get_list("Stock Ledger Entry", filters=base + not_reco + [["actual_qty", ">", 0]], fields=fields,
                               group_by="item_code, voucher_type", limit_page_length=0)
-    rows_out = frappe.get_list("Stock Ledger Entry", filters=base + [["actual_qty", "<", 0]], fields=fields,
+    rows_out = frappe.get_list("Stock Ledger Entry", filters=base + not_reco + [["actual_qty", "<", 0]], fields=fields,
                                group_by="item_code, voucher_type", limit_page_length=0)
+    # A stock reconciliation records the counted quantity; its effect is the
+    # change in value (and quantity) from the entry before it.
+    reco = frappe.get_list("Stock Ledger Entry", filters=base + [["voucher_type", "=", "Stock Reconciliation"]],
+                           fields=["name", "item_code", "warehouse", "posting_date",
+                                   "qty_after_transaction", "stock_value_difference"],
+                           limit_page_length=0)
+    for r in reco:
+        prev = frappe.get_all(
+            "Stock Ledger Entry",
+            filters=[["item_code", "=", r.item_code], ["warehouse", "=", r.warehouse], ["is_cancelled", "=", 0],
+                     ["posting_date", "<=", str(r.posting_date)]],
+            fields=["name", "qty_after_transaction"],
+            order_by="posting_date desc, posting_time desc, creation desc", limit_page_length=500,
+        )
+        names = [p.name for p in prev]
+        i = names.index(r.name) if r.name in names else -1
+        before = prev[i + 1] if 0 <= i < len(prev) - 1 else None
+        qty = flt(r.qty_after_transaction) - flt(before.qty_after_transaction if before else 0)
+        value = flt(r.stock_value_difference)
+        if abs(qty) < 1e-9 and abs(value) < 0.005:
+            continue
+        sign_up = value > 0 if abs(value) >= 0.005 else qty > 0
+        row = frappe._dict(item_code=r.item_code, voucher_type="Stock Reconciliation",
+                           qty=abs(qty) if sign_up else -abs(qty), value=value)
+        (rows_in if sign_up else rows_out).append(row)
 
     per_item, per_type = {}, {}
     for sign, rows in (("in", rows_in), ("out", rows_out)):
