@@ -216,13 +216,60 @@ def test_providers():
     return results
 
 
+# Room for a structured answer. Reasoning models (Groq's default gpt-oss,
+# Gemini) spend part of max_tokens thinking before they write, so a 15-line
+# order at the old 2000-token budget came back cut off mid-line.
+_EXTRACT_MIN_TOKENS = 6000
+
+
+def _parse_llm_json(text):
+    """The JSON object in an LLM reply: tolerates ``` fences and a sentence
+    before or after the object. None when there is no complete object."""
+    text = re.sub(r"```(?:json)?\s*|\s*```", "", text or "").strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except Exception:
+            return None
+    return None
+
+
+def _llm_json(prompt, system, what):
+    """Ask the LLM for a JSON object. A reply that is cut off or not valid
+    JSON is retried once with twice the room; if it still fails, the user
+    gets a plain message instead of half a JSON reply.
+    Returns (parsed_dict, llm_result)."""
+    from doc_intelligence.doc_intelligence.llm_engine import llm_call
+
+    configured = cint(frappe.db.get_single_value("Doc Intelligence Settings", "max_tokens_per_request"))
+    budget = max(configured, _EXTRACT_MIN_TOKENS)
+    result = {}
+    for attempt in range(2):
+        result = llm_call(prompt, system, budget, json_mode=True)
+        parsed = _parse_llm_json(result.get("text", ""))
+        if isinstance(parsed, dict) and not result.get("truncated"):
+            return parsed, result
+        if isinstance(parsed, dict) and attempt == 1:
+            return parsed, result
+        budget *= 2
+    frappe.throw(
+        f"The AI's answer for this {what} was incomplete (it stopped part-way through), even after a retry. "
+        "Try again; for a very long document, re-process it or split it into parts.",
+        title="Couldn't read the document",
+    )
+
+
 @frappe.whitelist()
 def create_purchase_invoice(doc_name):
     """Read a scanned supplier invoice (AI Document) and return everything the
     review dialog needs to create a draft Purchase Invoice with no typing:
     supplier (matched, or to be created), items (matched to Item, or to be
     created), tax (VAT etc.), currency, numbering series and company."""
-    from doc_intelligence.doc_intelligence.llm_engine import llm_call
 
     doc = frappe.get_doc("AI Document", doc_name)
     if doc.status != "Ready":
@@ -266,15 +313,8 @@ Document text:
 
 Return only the JSON, no explanation."""
 
-    settings = frappe.get_single("Doc Intelligence Settings")
-    result = llm_call(prompt, "You are a precise invoice data extractor. Return only valid JSON.",
-                      max(settings.max_tokens_per_request or 2000, 2000))
-
-    text = re.sub(r"```json\s*|\s*```", "", result.get("text", "")).strip()
-    try:
-        extracted = json.loads(text)
-    except Exception:
-        frappe.throw(f"AI could not parse invoice data. Raw response: {text[:500]}")
+    extracted, result = _llm_json(prompt, "You are a precise invoice data extractor. Return only valid JSON.",
+                                  "invoice")
 
     from doc_intelligence.doc_intelligence.validation import intelligent_supplier_match, validate_financials
 
@@ -830,7 +870,6 @@ _ENTITY_MATCH = {
 @frappe.whitelist()
 def extract_entity(doc_name, entity_type):
     """Use AI to extract fields for a target ERPNext entity from the AI Document text."""
-    from doc_intelligence.doc_intelligence.llm_engine import llm_call
 
     if entity_type not in _ENTITY_SCHEMAS:
         frappe.throw(f"Unsupported entity type: {entity_type}")
@@ -862,21 +901,10 @@ Document text:
 
 Return only the JSON object, no explanation, no markdown."""
 
-    settings = frappe.get_single("Doc Intelligence Settings")
     # Multi-record output needs more room than a single record; long lists
     # truncated mid-JSON would otherwise fail to parse.
-    result = llm_call(
-        prompt,
-        f"You are a precise {entity_type} data extractor. Return only valid JSON.",
-        max(cint(settings.max_tokens_per_request) or 2000, 4000),
-    )
-
-    text = result.get("text", "")
-    text = re.sub(r"```json\s*|\s*```", "", text).strip()
-    try:
-        parsed = json.loads(text)
-    except Exception:
-        frappe.throw(f"AI could not parse {entity_type} data. Raw response: {text[:500]}")
+    parsed, result = _llm_json(prompt, f"You are a precise {entity_type} data extractor. Return only valid JSON.",
+                               entity_type)
 
     records = _normalize_entity_records(parsed)
     if not records:
@@ -1208,7 +1236,6 @@ Return only the JSON object, no explanation, no markdown."""
 @frappe.whitelist()
 def extract_transaction(doc_name, txn_type):
     """AI-extract party + items for a transactional doctype."""
-    from doc_intelligence.doc_intelligence.llm_engine import llm_call
 
     if txn_type not in _TXN_CONFIG:
         frappe.throw(f"Unsupported transaction type: {txn_type}")
@@ -1220,18 +1247,8 @@ def extract_transaction(doc_name, txn_type):
         frappe.throw("No raw text found. Please re-process the document first.")
 
     cfg = _TXN_CONFIG[txn_type]
-    settings = frappe.get_single("Doc Intelligence Settings")
-    result = llm_call(
-        _txn_prompt(txn_type, doc.raw_text),
-        f"You are a precise {txn_type} data extractor. Return only valid JSON.",
-        settings.max_tokens_per_request or 2000,
-    )
-
-    text = re.sub(r"```json\s*|\s*```", "", result.get("text", "")).strip()
-    try:
-        extracted = json.loads(text)
-    except Exception:
-        frappe.throw(f"AI could not parse {txn_type} data. Raw response: {text[:500]}")
+    extracted, result = _llm_json(_txn_prompt(txn_type, doc.raw_text),
+                                  f"You are a precise {txn_type} data extractor. Return only valid JSON.", txn_type)
 
     # Match party (if this txn has one) using exact-then-fuzzy matching
     # with ambiguity detection, instead of a crude LIKE query.

@@ -241,9 +241,11 @@ def _call_openai_compat_model(provider, model, prompt, system, max_tokens, setti
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
     }
-    # Newer Gemini models "think" by default, which can take minutes and
-    # burn the whole token budget before any answer. Keep thinking low.
-    if provider["id"] == "gemini":
+    # Newer Gemini models and gpt-oss (Groq's default) "think" first, and that
+    # thinking is charged to max_tokens: on a 15-line purchase order it used
+    # enough of the budget that the JSON answer was cut off mid-line. Keep
+    # thinking low; models that don't accept the setting are retried without it.
+    if provider["id"] == "gemini" or "gpt-oss" in (model or ""):
         payload["reasoning_effort"] = "low"
     try:
         try:
@@ -257,12 +259,14 @@ def _call_openai_compat_model(provider, model, prompt, system, max_tokens, setti
                                            timeout=timeout, extra_headers=_extra_headers(provider), retries=retries)
             else:
                 raise
-        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        choice = (data.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
         # reasoning models (e.g. via openrouter/free) can return content=None
         text = msg.get("content") or ""
         usage = data.get("usage") or {}
         return {"text": text, "provider": provider["id"], "model": data.get("model") or model,
-                "tokens_in": usage.get("prompt_tokens", 0), "tokens_out": usage.get("completion_tokens", 0)}
+                "tokens_in": usage.get("prompt_tokens", 0), "tokens_out": usage.get("completion_tokens", 0),
+                "truncated": choice.get("finish_reason") == "length"}
     except (_RateLimitError, _ProviderError):
         raise
     except Exception as e:
@@ -284,7 +288,8 @@ def _call_claude(provider, prompt, system, max_tokens, settings):
         text = resp.content[0].text
         tokens_in = resp.usage.input_tokens
         tokens_out = resp.usage.output_tokens
-        return {"text": text, "provider": "claude", "model": model, "tokens_in": tokens_in, "tokens_out": tokens_out}
+        return {"text": text, "provider": "claude", "model": model, "tokens_in": tokens_in, "tokens_out": tokens_out,
+                "truncated": getattr(resp, "stop_reason", None) == "max_tokens"}
     except anthropic.RateLimitError as e:
         raise _RateLimitError(_err_msg(e))
     except Exception as e:
