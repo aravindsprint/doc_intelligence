@@ -8,8 +8,10 @@ from doc_intelligence.doc_intelligence.query_parsing import (
     DateRange,
     describe_range,
     detect_metric,
+    find_lead_user,
     mentions_a_date,
     parse_date_range,
+    strip_person,
     wants_breakdown,
 )
 
@@ -116,3 +118,36 @@ class TestParseDateRange(unittest.TestCase):
         self.assertEqual(describe_range(DateRange(date(2025, 1, 1), date(2025, 12, 31))), "2025")
         self.assertEqual(describe_range(DateRange(None, date(2026, 3, 31))), "as of 31 Mar 2026")
         self.assertEqual(describe_range(None), "all time")
+
+
+def person(q):
+    found = find_lead_user(q)
+    return (found["candidates"][0], found["scope"]) if found else None
+
+
+class TestLeadUser(unittest.TestCase):
+    def test_created_by_user(self):
+        q = "How many lead has sales.rep@example.com created this year ?"
+        self.assertEqual(person(q), ("sales.rep@example.com", "created"))
+        self.assertEqual(detect_metric(q), "leads_created")
+        self.assertEqual(parse(strip_person(q, "sales.rep@example.com")),
+                         DateRange(date(2026, 1, 1), date(2026, 12, 31)))
+        self.assertEqual(person("how many leads were created by Victor Okon in June 2026"),
+                         ("Victor Okon", "created"))
+        self.assertEqual(person("Victor's leads this year"), ("Victor", "created"))
+
+    def test_assigned_and_converted(self):
+        q = "leads assigned to June Okafor this month"
+        self.assertEqual(person(q), ("June Okafor", "assigned"))
+        # a first name that is also a month must not become the date
+        self.assertEqual(parse(strip_person(q, "June Okafor")),
+                         DateRange(date(2026, 12, 1), date(2026, 12, 31)))
+        self.assertEqual(person("how many leads converted by Victor this year"), ("Victor", "created"))
+
+    def test_not_a_person(self):
+        for q in ("leads created this month breakdown by status",
+                  "how many leads were created for June 2026",
+                  "leads created for 2026",
+                  "leads created by 10th March",
+                  "leads created by source this year"):
+            self.assertIsNone(find_lead_user(q), q)
