@@ -299,6 +299,7 @@ Return only the JSON, no explanation."""
             "uom": it.get("uom") or "Nos",
             "item_code": code,
             "status": "matched" if code else "new",
+            **_line_stock_flags(name, code),
         })
     if not items:
         items = [{
@@ -352,6 +353,8 @@ Return only the JSON, no explanation."""
         "company": company,
         "naming_series_options": series_options,
         "naming_series": default_series,
+        "update_stock": int(_scan_setting("scan_update_stock", 1) and any(i.get("is_stock_item") for i in items)),
+        "default_warehouse": _scan_warehouse(company),
         "doc_name": doc_name,
         "ai_provider": result.get("provider", ""),
         "validation": validation,
@@ -365,12 +368,14 @@ def create_purchase_invoice_doc(supplier=None, bill_no=None, bill_date=None, pos
                                  due_date=None, company=None, currency=None, items=None,
                                  remarks=None, naming_series=None,
                                  confirm_duplicate=0, tax_amount=0, tax_rate=0, tax_description=None,
-                                 tax_account=None):
+                                 tax_account=None, update_stock=0, set_warehouse=None):
     """Create a DRAFT Purchase Invoice. Anything the scan names that doesn't
     exist yet is created: the supplier (if `supplier` isn't an existing
-    Supplier) and each item (as a non-stock Item). Tax from the scan is added
-    as a Purchase Taxes and Charges row so the draft's total matches the
-    supplier's invoice.
+    Supplier) and each item (a stock Item when its line's `is_stock_item` is
+    ticked on the review screen, else a non-stock Item). Tax from the scan is
+    added as a Purchase Taxes and Charges row so the draft's total matches the
+    supplier's invoice. With `update_stock`, submitting the invoice receives
+    the stock lines into `set_warehouse` (no separate Purchase Receipt).
 
     Every argument is optional at the signature level because the SPA omits
     empty values: an invoice that prints no due date (or remarks, or number)
@@ -400,15 +405,16 @@ def create_purchase_invoice_doc(supplier=None, bill_no=None, bill_date=None, pos
             )
 
     expense_account = _pi_expense_account(company)
+    warehouse = None
+    if cint(update_stock) and any(_wants_stock(i) for i in items):
+        warehouse = _scan_warehouse(company, set_warehouse)
+        if not warehouse:
+            frappe.throw(f"Update Stock is ticked but {company} has no warehouse. "
+                         "Create one, or untick Update Stock.")
     pi_items = []
     for item in items:
         name = (item.get("item_name") or "Services").strip()
-        code = item.get("item_code") or _find_item(name)
-        if code and not frappe.db.exists("Item", code):
-            code = None
-        if not code:
-            code = _create_item(name, item.get("uom") or "Nos", flt(item.get("rate")))
-            created["items"].append(code)
+        code, is_stock = _resolve_line_item(item, company, warehouse, created)
         row = {
             "item_code": code,
             "item_name": name[:140],
@@ -417,7 +423,10 @@ def create_purchase_invoice_doc(supplier=None, bill_no=None, bill_date=None, pos
             "rate": flt(item.get("rate") or 0),
             "uom": _valid_uom(item.get("uom")),
         }
-        if expense_account:
+        if is_stock and warehouse:
+            # ERPNext books received stock to the warehouse's stock account.
+            row["warehouse"] = warehouse
+        elif expense_account:
             row["expense_account"] = expense_account
         pi_items.append(row)
 
@@ -439,6 +448,8 @@ def create_purchase_invoice_doc(supplier=None, bill_no=None, bill_date=None, pos
         "taxes": taxes,
         "remarks": remarks or "Created via Doc Intelligence",
     }
+    if warehouse and any(r.get("warehouse") for r in pi_items):
+        values.update({"update_stock": 1, "set_warehouse": warehouse})
     series = naming_series if naming_series in series_options else default_series
     if series:
         values["naming_series"] = series
@@ -456,6 +467,8 @@ def create_purchase_invoice_doc(supplier=None, bill_no=None, bill_date=None, pos
         "doctype": "Purchase Invoice",
         "grand_total": doc.grand_total,
         "currency": doc.currency,
+        "update_stock": cint(doc.get("update_stock")),
+        "warehouse": doc.get("set_warehouse"),
         "created": created,
         "warnings": [tax_note] if tax_note else [],
     }
@@ -1253,6 +1266,7 @@ def extract_transaction(doc_name, txn_type):
             "uom": _valid_uom(it.get("uom")),
             "item_code": code,                 # None => will be created
             "status": "matched" if code else "new",
+            **_line_stock_flags(name, code),
         })
 
     company = _pi_default_company()
@@ -1298,6 +1312,7 @@ def extract_transaction(doc_name, txn_type):
         "tax": tax,
         "currency": _resolve_currency(extracted.get("currency"), company),
         "company": company,
+        "default_warehouse": _scan_warehouse(company) if txn_type in _TXN_WAREHOUSE_DOCTYPES else None,
         "warnings": warnings,
         "doc_name": doc_name,
         "ai_provider": result.get("provider", ""),
@@ -1348,20 +1363,22 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
                     f"Pass confirm_duplicate=1 to create it anyway."
                 )
 
+    # Where stock lines will be received (PO), delivered from (SO) or requested into (MR)
+    warehouse = None
+    if txn_type in _TXN_WAREHOUSE_DOCTYPES and any(_wants_stock(i) for i in items):
+        warehouse = _scan_warehouse(company, header.get("warehouse"))
+
     # Resolve/create every line item so ERPNext validation passes
     resolved = []
     for it in items:
-        code = it.get("item_code") or _find_item(it.get("item_name"))
-        if code and not frappe.db.exists("Item", code):
-            code = None
-        if not code:
-            code = _create_item(it.get("item_name"), it.get("uom") or "Nos", flt(it.get("rate")))
-            created["items"].append(code)
+        code, is_stock = _resolve_line_item(it, company, warehouse, created)
         row = {
             "item_code": code,
             "qty": flt(it.get("qty") or 1),
             "uom": _valid_uom(it.get("uom")),
         }
+        if is_stock and warehouse:
+            row["warehouse"] = warehouse
         if it.get("description"):
             row["description"] = it["description"]
         # rate applies to buying/selling txns; Material Request has no rate
@@ -1412,6 +1429,9 @@ def create_transaction_doc(txn_type, header, items, confirm_duplicate=0):
             "schedule_date": header.get("required_by") or nowdate(),
         })
 
+    if warehouse and any(r.get("warehouse") for r in resolved):
+        base["set_warehouse"] = warehouse
+
     doc = frappe.get_doc(base)
     doc.insert(ignore_mandatory=True)   # DRAFT — no submit
     # Commits immediately after insert() so the newly-created draft record is
@@ -1454,22 +1474,118 @@ def _valid_uom(uom):
     return "Nos" if frappe.db.exists("UOM", "Nos") else (frappe.db.get_value("UOM", {}, "name") or "Nos")
 
 
-def _create_item(name, uom="Nos", rate=0):
-    """Create a minimal non-stock Item so it can be used on a transaction line."""
+def _create_item(name, uom="Nos", rate=0, is_stock_item=0, company=None, warehouse=None):
+    """Create a minimal Item so it can be used on a transaction line: a stock
+    Item (tracked in inventory, default warehouse set for the company) when
+    is_stock_item, else a non-stock / service Item."""
     name = (name or "Item").strip()
     uom = _valid_uom(uom)
-    doc = frappe.get_doc({
+    values = {
         "doctype": "Item",
         "item_code": name[:140],
         "item_name": name[:140],
         "description": name,
         "item_group": _default_item_group(),
         "stock_uom": uom or "Nos",
-        "is_stock_item": 0,             # service/non-stock so no warehouse needed as draft
+        "is_stock_item": 1 if cint(is_stock_item) else 0,
         "standard_rate": flt(rate),
-    })
+    }
+    if cint(is_stock_item):
+        # Opening valuation until the first receipt sets the real one.
+        values["valuation_rate"] = flt(rate)
+        if company and warehouse:
+            values["item_defaults"] = [{"company": company, "default_warehouse": warehouse}]
+    doc = frappe.get_doc(values)
     doc.insert(ignore_mandatory=True, ignore_permissions=True)
     return doc.name
+
+
+# ---- Inventory (stock items) for scanned documents ----
+
+# Orders whose stock lines carry a warehouse: received into (Purchase Order),
+# delivered from (Sales Order) or requested into (Material Request).
+_TXN_WAREHOUSE_DOCTYPES = ("Purchase Order", "Sales Order", "Material Request")
+
+# Lines that are services, not goods, even when "new items are stock items" is on.
+_SERVICE_LINE = re.compile(
+    r"\b(freight|transport\w*|haulage|delivery|shipping|carriage|logistics|handling|courier|"
+    r"installation|install|setup|labou?r|services?|servicing|maintenance|repairs?|consult\w*|"
+    r"training|fees?|charges?|commission|rent(al)?|subscription|licen[cs]e|insurance|support|"
+    r"workmanship|demurrage|clearing)\b",
+    re.I,
+)
+
+
+def _scan_setting(fieldname, default):
+    """A Doc Intelligence Settings value, or `default` on a site where the
+    field has never been saved. Read from tabSingles directly: get_single_value
+    turns a never-saved Check into 0, which would read as "switched off"."""
+    singles = frappe.qb.DocType("Singles")
+    rows = (frappe.qb.from_(singles).select(singles.value)
+            .where((singles.doctype == "Doc Intelligence Settings") & (singles.field == fieldname))
+            .run())
+    if not rows or rows[0][0] in (None, ""):
+        return default
+    return rows[0][0]
+
+
+def _line_stock_flags(name, code):
+    """`is_stock_item` for a review-screen line, and whether it is locked.
+    An existing item keeps its own type; a new one follows the setting,
+    except service-like lines (freight, installation, ...), which start as
+    non-stock. The reviewer can change any unlocked line."""
+    if code:
+        return {"is_stock_item": cint(frappe.db.get_value("Item", code, "is_stock_item")), "stock_locked": 1}
+    default = cint(_scan_setting("scan_items_as_stock", 1))
+    if default and _SERVICE_LINE.search(name or ""):
+        default = 0
+    return {"is_stock_item": default, "stock_locked": 0}
+
+
+def _wants_stock(line):
+    """Will this line be a stock line once created/resolved?"""
+    code = line.get("item_code") or _find_item(line.get("item_name"))
+    if code and frappe.db.exists("Item", code):
+        return bool(cint(frappe.db.get_value("Item", code, "is_stock_item")))
+    return bool(cint(line.get("is_stock_item")))
+
+
+def _resolve_line_item(line, company, warehouse, created):
+    """(item_code, is_stock_item) for a line: the existing item, else a new one
+    created as stock / non-stock per the line's review-screen tick."""
+    code = line.get("item_code") or _find_item(line.get("item_name"))
+    if code and not frappe.db.exists("Item", code):
+        code = None
+    if code:
+        return code, bool(cint(frappe.db.get_value("Item", code, "is_stock_item")))
+    is_stock = cint(line.get("is_stock_item"))
+    code = _create_item(line.get("item_name"), line.get("uom") or "Nos", flt(line.get("rate")),
+                        is_stock_item=is_stock, company=company, warehouse=warehouse)
+    created["items"].append(code)
+    return code, bool(is_stock)
+
+
+def _scan_warehouse(company, requested=None):
+    """Warehouse for scanned stock lines: the one picked on the review screen,
+    else the Doc Intelligence default, else Stock Settings' default, else the
+    company's "Stores" warehouse, else its first warehouse. Only an enabled,
+    non-group warehouse of `company` is ever returned."""
+    if not company:
+        return None
+    candidates = [requested, _scan_setting("scan_default_warehouse", None)]
+    try:
+        candidates.append(frappe.db.get_single_value("Stock Settings", "default_warehouse"))
+    except Exception:
+        pass
+    for wh in candidates:
+        if not wh:
+            continue
+        info = frappe.db.get_value("Warehouse", wh, ["company", "is_group", "disabled"], as_dict=True)
+        if info and info.company == company and not info.is_group and not info.disabled:
+            return wh
+    filters = {"company": company, "is_group": 0, "disabled": 0}
+    return (frappe.db.get_value("Warehouse", {**filters, "warehouse_name": "Stores"}, "name")
+            or frappe.db.get_value("Warehouse", filters, "name", order_by="name asc"))
 
 
 # =====================================================================
