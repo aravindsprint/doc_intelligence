@@ -283,7 +283,7 @@ def mentions_a_date(question):
 LEAD_METRICS = ("leads_created", "leads_to_opportunity", "leads_to_quotation", "leads_to_customer")
 BALANCE_METRICS = ("receivable", "payable")
 PNL_METRICS = ("revenue", "expenses", "profit")
-STOCK_METRICS = ("stock_balance", "low_stock", "stock_movement")
+STOCK_METRICS = ("stock_balance", "low_stock", "stock_movement", "warehouses")
 METRICS = LEAD_METRICS + BALANCE_METRICS + PNL_METRICS + STOCK_METRICS
 
 _BREAKDOWN = re.compile(
@@ -442,6 +442,11 @@ def detect_stock_metric(q):
     if _NOT_STOCK.search(q):
         return None
     stocky = re.search(r"\b" + _STOCKY + r"\b", q)
+    # "how many warehouses do we have", "show list of warehouses"
+    if re.search(r"\b(ware\s?houses?|godowns?|stores)\b", q) and re.search(
+            r"\b(how\s+many|count|number\s+of|no\.?\s+of|list|show|which|what|all)\b", q) \
+            and not stocky and not _LOW.search(q) and not (_MOVE_IN.search(q) or _MOVE_OUT.search(q) or _MOVE_ANY.search(q)):
+        return "warehouses"
     itemy = re.search(r"\b(items?|products?|materials?|goods|sku)\b", q)
     if _LOW.search(q) and (stocky or itemy):
         return "low_stock"

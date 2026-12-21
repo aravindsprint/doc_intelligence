@@ -168,6 +168,9 @@ class TestStockQuestions(unittest.TestCase):
             "stock received last month": "stock_movement",
             "raw materials consumed last week": "stock_movement",
             "stock movement in main store": "stock_movement",
+            "how many warehouse do we have ?": "warehouses",
+            "Show list of warehouses": "warehouses",
+            "stock value by warehouse": "stock_balance",
         }
         for q, metric in cases.items():
             self.assertEqual(detect_metric(q), metric, q)

@@ -30,6 +30,9 @@ READ_DOCTYPES = [
     "Material Request", "Stock Entry", "Journal Entry",
     "Item", "Customer", "Supplier", "Employee", "Lead", "Opportunity",
     "Task", "ToDo", "Contact", "Address",
+    # setup / master lists people ask about ("how many warehouses", "list item groups")
+    "Warehouse", "Item Group", "UOM", "Brand", "Customer Group", "Supplier Group", "Territory",
+    "Cost Center", "Department", "Designation", "Project", "Sales Person",
 ]
 
 # Deliberately excludes anything transactional/financial — drafts created
@@ -73,6 +76,18 @@ _DOCTYPE_KEYWORDS = {
     "ToDo": ["todo", "to-do", "to do"],
     "Contact": ["contact"],
     "Address": ["address"],
+    "Warehouse": ["warehouse", "store", "godown", "location"],
+    "Item Group": ["item group", "category", "categories", "product group"],
+    "UOM": ["uom", "unit of measure", "units"],
+    "Brand": ["brand"],
+    "Customer Group": ["customer group", "customer type", "customer categor"],
+    "Supplier Group": ["supplier group", "vendor group", "supplier categor"],
+    "Territory": ["territory", "territories", "region"],
+    "Cost Center": ["cost center", "cost centre"],
+    "Department": ["department"],
+    "Designation": ["designation", "job title", "role"],
+    "Project": ["project"],
+    "Sales Person": ["sales person", "salesperson", "sales rep", "sales team"],
 }
 
 
@@ -242,6 +257,7 @@ the conversion), "assigned" means the person is the Lead Owner. Never answer suc
     stock_balance        — stock on hand: quantity and value of stock, now (or as of to_date)
     low_stock            — items low in stock / below re-order level / out of stock
     stock_movement       — stock received (direction "in") or issued (direction "out") in a period
+    warehouses           — how many warehouses there are, and the list with their stock
   For stock metrics set "item", "warehouse" or "item_group" (exact names as written) only if the \
 question names one, "threshold" for "less than N in stock", and "direction" for stock_movement.
   Resolve the period into from_date/to_date (inclusive) using "today"; for receivable/payable set \
