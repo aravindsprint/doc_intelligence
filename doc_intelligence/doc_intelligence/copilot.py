@@ -207,6 +207,8 @@ Output schema (all keys required unless noted):
   "breakdown": true | false,              // ONLY for metric
   "company": "<company name>" | null,     // ONLY for metric, only if the user named one
   "user": "<email or name>" | null,       // ONLY for lead metrics, only if a person is named
+  "item": "<item>" | null, "warehouse": "<warehouse>" | null, "item_group": "<group>" | null,  // ONLY for stock metrics
+  "threshold": <number> | null, "direction": "in" | "out" | null,  // ONLY for low_stock / stock_movement
   "user_scope": "created" | "assigned",   // ONLY with "user": "assigned" for assigned to / owned by / lead owner
   "note": "<one short sentence of what you're about to do, shown to the user>"
 }
@@ -237,6 +239,11 @@ the conversion), "assigned" means the person is the Lead Owner. Never answer suc
     revenue              — income / sales revenue / turnover for a period
     expenses             — expenses / expenditure / costs for a period
     profit               — net profit or loss for a period
+    stock_balance        — stock on hand: quantity and value of stock, now (or as of to_date)
+    low_stock            — items low in stock / below re-order level / out of stock
+    stock_movement       — stock received (direction "in") or issued (direction "out") in a period
+  For stock metrics set "item", "warehouse" or "item_group" (exact names as written) only if the \
+question names one, "threshold" for "less than N in stock", and "direction" for stock_movement.
   Resolve the period into from_date/to_date (inclusive) using "today"; for receivable/payable set \
 only to_date (null = today). Leave both null if no period was mentioned. Set "breakdown" true when the \
 user asks for a breakdown / split / details / by customer, supplier or account / ageing.
@@ -427,7 +434,9 @@ def execute_plan(plan, user=None):
 
         return run_metric(plan["metric"], plan.get("from_date"), plan.get("to_date"),
                           company=plan.get("company"), breakdown=plan.get("breakdown"),
-                          user=plan.get("user"), user_scope=plan.get("user_scope") or "created")
+                          user=plan.get("user"), user_scope=plan.get("user_scope") or "created",
+                          item=plan.get("item"), warehouse=plan.get("warehouse"), item_group=plan.get("item_group"),
+                          threshold=plan.get("threshold"), direction=plan.get("direction"), resolve_names=True)
 
     doctype = plan["doctype"]
     filters = plan["filters"]
